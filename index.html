@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#1F2937">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Conciliación Bancaria</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" type="image/png" href="./icon-192.png">
+  <link rel="apple-touch-icon" href="./icon-192.png">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <img src="./icon-192.png" alt="Logo" class="brand-logo">
+      <div>
+        <h1>Conciliación</h1>
+        <p id="statusLine" class="status-line">Sin conectar</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button id="btnRefresh" class="icon-btn" type="button" title="Actualizar" aria-label="Actualizar">&#x21BB;</button>
+      <button id="btnOpenSettings" class="icon-btn" type="button" title="Ajustes" aria-label="Ajustes">&#x2699;</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Aviso si faltan credenciales -->
+    <section id="setupBanner" class="card banner-warn hidden">
+      <p><strong>Configura tu conexión</strong> para empezar: pega tu URL <code>/exec</code> de Apps Script y tu <code>APP_API_TOKEN</code>. Se guardan únicamente en este dispositivo.</p>
+      <button id="btnSetupNow" class="btn btn-primary btn-sm" type="button">Configurar ahora</button>
+    </section>
+
+    <!-- PANTALLA 1: RESUMEN -->
+    <section id="tab-resumen" class="tab-panel active">
+      <div class="card">
+        <div class="row-between">
+          <label for="resumenCuentaFilter" class="field-label">Cuenta activa</label>
+          <span id="badgeBcv" class="pill pill-muted">BCV: —</span>
+        </div>
+        <select id="resumenCuentaFilter" class="input"></select>
+      </div>
+
+      <div id="resumenCards" class="stack">
+        <div class="card muted-center">Pulsa actualizar o configura tu conexión para ver tus saldos.</div>
+      </div>
+
+      <div class="card">
+        <h2 class="section-title">Acciones rápidas</h2>
+        <div class="quick-grid">
+          <button type="button" class="quick-btn" data-go-tab="precarga" data-mode="precarga">
+            <span class="q-ico">&#x1F4F7;</span>
+            <span>Precarga / Foto</span>
+          </button>
+          <button type="button" class="quick-btn" data-go-tab="precarga" data-mode="manual">
+            <span class="q-ico">&#x2795;</span>
+            <span>Manual directo</span>
+          </button>
+          <button type="button" class="quick-btn" data-go-tab="cierre">
+            <span class="q-ico">&#x1F4C4;</span>
+            <span>Cierre diario</span>
+          </button>
+          <button type="button" class="quick-btn" data-go-tab="auditoria">
+            <span class="q-ico">&#x1F6E1;</span>
+            <span>Auditar libros</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- PANTALLA 2: PRECARGA / MANUAL -->
+    <section id="tab-precarga" class="tab-panel">
+      <div class="segmented" role="tablist">
+        <button type="button" id="segPrecarga" class="seg-btn active" data-mode="precarga">Precarga (por conciliar)</button>
+        <button type="button" id="segManual" class="seg-btn" data-mode="manual">Movimiento directo</button>
+      </div>
+
+      <!-- MODO PRECARGA -->
+      <div id="panelPrecarga" class="stack">
+        <div class="card">
+          <div class="row-between">
+            <h2 class="section-title">1. Comprobante (opcional)</h2>
+            <span id="hashBadge" class="pill pill-muted hidden">SHA-256 listo</span>
+          </div>
+          <p class="hint">Puedes compartir la captura directo desde el banco hacia esta app o subirla aquí. No altera el saldo real hasta el cierre diario. Evita subir capturas reales sensibles usando el nivel gratuito de Gemini API.</p>
+          <div class="file-actions">
+            <label class="btn btn-secondary file-label">
+              Elegir / tomar foto
+              <input id="inputImagen" type="file" accept="image/*" hidden>
+            </label>
+            <button id="btnAnalizarImg" class="btn btn-primary" type="button" disabled>Leer con IA</button>
+            <button id="btnClearImg" class="btn btn-ghost btn-sm hidden" type="button">Quitar</button>
+          </div>
+          <div id="imgPreviewWrap" class="img-preview-wrap hidden">
+            <img id="imgPreview" alt="Vista previa comprobante">
+            <div class="img-meta">
+              <div id="imgSizeInfo">—</div>
+              <div id="imgHashInfo" class="mono small"></div>
+            </div>
+          </div>
+          <div id="ocrAlert" class="alert hidden"></div>
+        </div>
+
+        <form id="formPrecarga" class="card stack-sm">
+          <h2 class="section-title">2. Datos de la precarga</h2>
+          <div class="grid-2">
+            <div>
+              <label for="prcCuenta" class="field-label">Cuenta *</label>
+              <select id="prcCuenta" class="input" required></select>
+            </div>
+            <div>
+              <label for="prcTipo" class="field-label">Tipo *</label>
+              <select id="prcTipo" class="input" required>
+                <option value="Ingreso">Ingreso (Cobro)</option>
+                <option value="Salida">Salida (Pago)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <label for="prcMonto" class="field-label">Monto (Bs) *</label>
+              <input id="prcMonto" class="input" type="text" inputmode="decimal" placeholder="0,00" required>
+            </div>
+            <div>
+              <label for="prcFecha" class="field-label">Fecha estimada *</label>
+              <input id="prcFecha" class="input" type="date" required>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <label for="prcMedio" class="field-label">Medio *</label>
+              <select id="prcMedio" class="input" required>
+                <option value="Pago Móvil">Pago Móvil</option>
+                <option value="Transferencia">Transferencia</option>
+                <option value="POS">POS</option>
+                <option value="Efectivo">Efectivo</option>
+                <option value="Otro">Otro</option>
+              </select>
+            </div>
+            <div>
+              <label for="prcCategoria" class="field-label">Categoría *</label>
+              <select id="prcCategoria" class="input" required></select>
+            </div>
+          </div>
+
+          <div id="pmComisionBox" class="sub-box hidden">
+            <label class="checkbox-row">
+              <input id="prcMismoBanco" type="checkbox">
+              <span>Pago Móvil al mismo banco</span>
+            </label>
+            <div class="small muted">Comisión estimada informativa: <strong id="prcComisionEst">0,00 Bs</strong>. Al cierre manda el débito real del extracto bancario.</div>
+          </div>
+
+          <div>
+            <label for="prcRef" class="field-label">Referencia reportada</label>
+            <input id="prcRef" class="input" type="text" inputmode="text" placeholder="Ej. 00123456">
+          </div>
+
+          <div>
+            <label for="prcConcepto" class="field-label">Concepto</label>
+            <input id="prcConcepto" class="input" type="text" placeholder="Cliente / proveedor / motivo">
+          </div>
+
+          <div>
+            <label for="prcNotas" class="field-label">Notas</label>
+            <textarea id="prcNotas" class="input" rows="2" placeholder="Observaciones opcionales"></textarea>
+          </div>
+
+          <button id="btnGuardarPrecarga" class="btn btn-primary" type="submit">Guardar precarga (no afecta saldo)</button>
+        </form>
+      </div>
+
+      <!-- MODO MOVIMIENTO DIRECTO MANUAL -->
+      <div id="panelManual" class="stack hidden">
+        <form id="formManual" class="card stack-sm">
+          <h2 class="section-title">Crédito / Débito manual directo</h2>
+          <p class="hint">Úsalo solo para ajustes, mantenimiento bancario o movimientos que no requieren esperar precarga. Impacta directamente en <code>Movimientos</code> y en el saldo confirmado.</p>
+
+          <div class="grid-2">
+            <div>
+              <label for="manCuenta" class="field-label">Cuenta *</label>
+              <select id="manCuenta" class="input" required></select>
+            </div>
+            <div>
+              <label for="manTipo" class="field-label">Tipo *</label>
+              <select id="manTipo" class="input" required>
+                <option value="Salida">Débito (Salida)</option>
+                <option value="Ingreso">Crédito (Ingreso)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <label for="manMonto" class="field-label">Monto (Bs) *</label>
+              <input id="manMonto" class="input" type="text" inputmode="decimal" placeholder="0,00" required>
+            </div>
+            <div>
+              <label for="manFecha" class="field-label">Fecha operación *</label>
+              <input id="manFecha" class="input" type="date" required>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <label for="manMedio" class="field-label">Medio</label>
+              <select id="manMedio" class="input">
+                <option value="Otro">Otro</option>
+                <option value="Comisión">Comisión</option>
+                <option value="Pago Móvil">Pago Móvil</option>
+                <option value="Transferencia">Transferencia</option>
+                <option value="POS">POS</option>
+                <option value="Efectivo">Efectivo</option>
+              </select>
+            </div>
+            <div>
+              <label for="manCategoria" class="field-label">Categoría</label>
+              <select id="manCategoria" class="input"></select>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <label for="manComision" class="field-label">Comisión vinculada (Bs)</label>
+              <input id="manComision" class="input" type="text" inputmode="decimal" placeholder="0,00">
+            </div>
+            <div>
+              <label for="manTasaBcv" class="field-label">Tasa BCV ref.</label>
+              <input id="manTasaBcv" class="input" type="text" inputmode="decimal" placeholder="Auto config">
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <label for="manRef" class="field-label">Referencia</label>
+              <input id="manRef" class="input" type="text" placeholder="Opcional">
+            </div>
+            <div>
+              <label for="manHora" class="field-label">Hora</label>
+              <input id="manHora" class="input" type="time">
+            </div>
+          </div>
+
+          <div>
+            <label for="manBenef" class="field-label">Beneficiario / Origen</label>
+            <input id="manBenef" class="input" type="text" placeholder="Banco / proveedor / cliente">
+          </div>
+
+          <div>
+            <label for="manConcepto" class="field-label">Concepto</label>
+            <input id="manConcepto" class="input" type="text" placeholder="Ej. Comisión mantenimiento mensual">
+          </div>
+
+          <div>
+            <label for="manNotas" class="field-label">Notas</label>
+            <textarea id="manNotas" class="input" rows="2"></textarea>
+          </div>
+
+          <label class="checkbox-row">
+            <input id="manConciliado" type="checkbox">
+            <span>Marcar como conciliado</span>
+          </label>
+
+          <button id="btnGuardarManual" class="btn btn-primary" type="submit">Registrar movimiento directo</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- PANTALLA 3: CIERRE DIARIO Y EXCEPCIONES -->
+    <section id="tab-cierre" class="tab-panel">
+      <div class="card stack-sm">
+        <h2 class="section-title">1. Importar estado de cuenta mensual</h2>
+        <p class="hint">Sube el acumulado del mes (día 1 hasta hoy) en <strong>CSV</strong> (nativo y sin conexión) o <strong>Excel</strong> (<code>.xlsx/.xls</code>). El cruce por multiconjunto evita duplicados automáticamente.</p>
+
+        <div class="grid-2">
+          <div>
+            <label for="extCuenta" class="field-label">Cuenta *</label>
+            <select id="extCuenta" class="input"></select>
+          </div>
+          <div>
+            <label for="extPeriodo" class="field-label">Periodo (YYYY-MM) *</label>
+            <input id="extPeriodo" class="input" type="month">
+          </div>
+        </div>
+
+        <label class="btn btn-secondary file-label">
+          Seleccionar archivo CSV / Excel
+          <input id="inputExtracto" type="file" accept=".csv,.txt,.xlsx,.xls" hidden>
+        </label>
+        <div id="extFileInfo" class="small muted"></div>
+      </div>
+
+      <!-- Mapeo y vista previa -->
+      <div id="extMapperCard" class="card stack-sm hidden">
+        <div class="row-between">
+          <h2 class="section-title">2. Mapeo de columnas</h2>
+          <button id="btnToggleMapper" type="button" class="btn btn-ghost btn-sm">Ocultar</button>
+        </div>
+
+        <div id="mapperBody" class="stack-sm">
+          <div>
+            <label for="mapHeaderRow" class="field-label">Fila de encabezados</label>
+            <select id="mapHeaderRow" class="input"></select>
+          </div>
+          <div class="grid-2">
+            <div>
+              <label for="mapFecha" class="field-label">Fecha *</label>
+              <select id="mapFecha" class="input"></select>
+            </div>
+            <div>
+              <label for="mapRef" class="field-label">Referencia</label>
+              <select id="mapRef" class="input"></select>
+            </div>
+          </div>
+          <div>
+            <label for="mapDesc" class="field-label">Descripción / Concepto</label>
+            <select id="mapDesc" class="input"></select>
+          </div>
+          <div>
+            <label for="mapAmountMode" class="field-label">Formato de importes</label>
+            <select id="mapAmountMode" class="input">
+              <option value="two">2 columnas (Débito y Crédito)</option>
+              <option value="one">1 columna con signo (- = débito, + = crédito)</option>
+            </select>
+          </div>
+          <div id="twoColWrap" class="grid-2">
+            <div>
+              <label for="mapDebito" class="field-label">Columna Débito *</label>
+              <select id="mapDebito" class="input"></select>
+            </div>
+            <div>
+              <label for="mapCredito" class="field-label">Columna Crédito *</label>
+              <select id="mapCredito" class="input"></select>
+            </div>
+          </div>
+          <div id="oneColWrap" class="hidden">
+            <label for="mapMontoUnico" class="field-label">Columna Monto *</label>
+            <select id="mapMontoUnico" class="input"></select>
+          </div>
+          <div>
+            <label for="mapSaldo" class="field-label">Saldo después (recomendado)</label>
+            <select id="mapSaldo" class="input"></select>
+          </div>
+          <label class="checkbox-row">
+            <input id="mapSavePreset" type="checkbox" checked>
+            <span>Recordar este mapeo para esta cuenta</span>
+          </label>
+        </div>
+
+        <hr class="sep">
+
+        <h3 class="section-subtitle">3. Saldos de control (Control 1)</h3>
+        <div class="grid-2">
+          <div>
+            <label for="extFechaDesde" class="field-label">Fecha desde</label>
+            <input id="extFechaDesde" class="input" type="date">
+          </div>
+          <div>
+            <label for="extFechaHasta" class="field-label">Fecha hasta</label>
+            <input id="extFechaHasta" class="input" type="date">
+          </div>
+        </div>
+        <div class="grid-2">
+          <div>
+            <label for="extSaldoInicial" class="field-label">Saldo inicial (Bs) *</label>
+            <input id="extSaldoInicial" class="input" type="text" inputmode="decimal" placeholder="0,00">
+          </div>
+          <div>
+            <label for="extSaldoFinal" class="field-label">Saldo final banco (Bs) *</label>
+            <input id="extSaldoFinal" class="input" type="text" inputmode="decimal" placeholder="0,00">
+          </div>
+        </div>
+
+        <div id="extCheckBox" class="sub-box small"></div>
+
+        <div class="table-wrap">
+          <table id="extPreviewTable" class="mini-table">
+            <thead>
+              <tr><th>Fecha</th><th>Ref.</th><th>Descripción</th><th>Débito</th><th>Crédito</th><th>Saldo</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+
+        <button id="btnImportarExtracto" class="btn btn-primary" type="button">Importar extracto y auditar</button>
+      </div>
+
+      <!-- Resultado de auditoría del lote -->
+      <div id="extResultCard" class="card stack-sm hidden"></div>
+
+      <!-- Bandeja de excepciones -->
+      <div id="excepcionesCard" class="card stack-sm hidden">
+        <div class="row-between">
+          <h2 class="section-title">Excepciones pendientes</h2>
+          <button id="btnClearExcepciones" type="button" class="btn btn-ghost btn-sm">Limpiar vista</button>
+        </div>
+        <div id="excNivel2Wrap" class="stack-sm"></div>
+        <div id="excSinPrecWrap" class="stack-sm"></div>
+        <div id="excVencidasWrap" class="stack-sm"></div>
+
+        <div class="sub-box stack-sm">
+          <h3 class="section-subtitle">Liquidar lote POS (opcional)</h3>
+          <p class="hint">Cruza varias precargas (<code>PRC-...</code> separadas por coma) contra un único crédito neto en banco (<code>EXT-...</code>). La diferencia se asienta como comisión.</p>
+          <div class="grid-2">
+            <div>
+              <label for="posLineaId" class="field-label">ID_Linea banco (crédito)</label>
+              <input id="posLineaId" class="input" type="text" placeholder="EXT-000012">
+            </div>
+            <div>
+              <label for="posCategoria" class="field-label">Categoría ingreso</label>
+              <select id="posCategoria" class="input"></select>
+            </div>
+          </div>
+          <div>
+            <label for="posPrecargasIds" class="field-label">IDs de Precargas (coma)</label>
+            <input id="posPrecargasIds" class="input" type="text" placeholder="PRC-000001, PRC-000002">
+          </div>
+          <div>
+            <label for="posConcepto" class="field-label">Concepto lote POS</label>
+            <input id="posConcepto" class="input" type="text" placeholder="Ej. Lote cierre día">
+          </div>
+        </div>
+
+        <button id="btnResolverExcepciones" class="btn btn-primary" type="button">Aplicar excepciones seleccionadas</button>
+      </div>
+    </section>
+
+    <!-- PANTALLA 4: AUDITORÍA Y ACTIVIDAD -->
+    <section id="tab-auditoria" class="tab-panel">
+      <div class="card stack-sm">
+        <h2 class="section-title">Auditoría de integridad</h2>
+        <p class="hint">Recalcula el <code>Snapshot_Hash</code> de cada fila en <code>Movimientos</code> y detecta ediciones manuales o vínculos huérfanos contra <code>Extracto_Bancario</code>.</p>
+        <div class="grid-2">
+          <select id="audCuenta" class="input"></select>
+          <button id="btnAuditarIntegridad" class="btn btn-primary" type="button">Verificar ahora</button>
+        </div>
+        <div id="audResultBox" class="sub-box hidden"></div>
+      </div>
+
+      <div class="card stack-sm">
+        <div class="row-between">
+          <h2 class="section-title">Actividad reciente (este equipo)</h2>
+          <button id="btnClearLog" type="button" class="btn btn-ghost btn-sm">Borrar</button>
+        </div>
+        <p class="hint">Muestra las últimas operaciones enviadas desde este navegador. El historial completo multi-dispositivo reside en Google Sheets (<code>Movimientos</code>, <code>Precargas</code> y <code>Auditoria_Lotes</code>).</p>
+        <div id="localLogList" class="stack-sm"></div>
+      </div>
+
+      <div class="card stack-sm">
+        <h2 class="section-title">Conexión y respaldo</h2>
+        <div class="row-wrap">
+          <button id="btnOpenSettings2" class="btn btn-secondary" type="button">Editar URL / Token</button>
+          <button id="btnExportLog" class="btn btn-ghost" type="button">Exportar log JSON</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Navegación inferior -->
+  <nav class="bottom-nav" aria-label="Navegación principal">
+    <button type="button" class="nav-btn active" data-tab="resumen">
+      <span class="nav-ico">&#x1F3E0;</span><span>Resumen</span>
+    </button>
+    <button type="button" class="nav-btn" data-tab="precarga">
+      <span class="nav-ico">&#x2795;</span><span>Precarga</span>
+    </button>
+    <button type="button" class="nav-btn" data-tab="cierre">
+      <span class="nav-ico">&#x1F4C4;</span><span>Cierre</span>
+    </button>
+    <button type="button" class="nav-btn" data-tab="auditoria">
+      <span class="nav-ico">&#x1F6E1;</span><span>Auditoría</span>
+    </button>
+  </nav>
+
+  <!-- Modal de configuración de conexión -->
+  <div id="settingsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal-card stack-sm">
+      <div class="row-between">
+        <h2 id="settingsTitle" class="section-title">Conexión a Apps Script</h2>
+        <button id="btnCloseSettings" class="icon-btn-dark" type="button" aria-label="Cerrar">&times;</button>
+      </div>
+      <p class="hint">Estos datos se almacenan únicamente en el <code>localStorage</code> de tu navegador y nunca se incluyen en GitHub Pages.</p>
+      <div>
+        <label for="cfgApiUrl" class="field-label">URL de la aplicación web (/exec) *</label>
+        <input id="cfgApiUrl" class="input" type="url" placeholder="https://script.google.com/macros/s/.../exec">
+      </div>
+      <div>
+        <label for="cfgApiToken" class="field-label">APP_API_TOKEN *</label>
+        <input id="cfgApiToken" class="input" type="password" placeholder="Pega tu APP_API_TOKEN" autocomplete="off">
+      </div>
+      <label class="checkbox-row">
+        <input id="cfgShowToken" type="checkbox">
+        <span>Mostrar token</span>
+      </label>
+      <div class="row-wrap">
+        <button id="btnSaveSettings" class="btn btn-primary" type="button">Guardar y probar</button>
+        <button id="btnDisconnect" class="btn btn-danger-outline" type="button">Olvidar credenciales</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
