@@ -289,7 +289,7 @@
 
         <label class="btn btn-secondary file-label">
           Seleccionar archivo CSV / Excel
-          <input id="inputExtracto" type="file" accept=".csv,.txt,.xlsx,.xls" hidden>
+          <input id="inputExtracto" type="file" accept=".csv,.txt,.xlsx,.xls,text/csv,text/comma-separated-values,text/plain" hidden>
         </label>
         <div id="extFileInfo" class="small muted"></div>
       </div>
@@ -298,7 +298,10 @@
       <div id="extMapperCard" class="card stack-sm hidden">
         <div class="row-between">
           <h2 class="section-title">2. Mapeo de columnas</h2>
-          <button id="btnToggleMapper" type="button" class="btn btn-ghost btn-sm">Ocultar</button>
+          <div class="row-wrap">
+            <span id="mapSummaryBadge" class="pill pill-muted hidden"></span>
+            <button id="btnToggleMapper" type="button" class="btn btn-ghost btn-sm">Ocultar</button>
+          </div>
         </div>
 
         <div id="mapperBody" class="stack-sm">

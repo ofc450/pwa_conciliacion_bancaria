@@ -5,6 +5,7 @@ const LS_CFG = 'cb_api_config_v1';
 const LS_MAP_PREFIX = 'cb_colmap_v1_';
 const LS_EXC = 'cb_excepciones_v1';
 const LS_LOG = 'cb_local_log_v1';
+const LS_SINI_PREFIX = 'cb_sini_v1_';
 const SHARED_CACHE = 'conciliacion-shared-v1';
 const SHARED_KEY_URL = new URL('./__shared_receipt__', location.href).href;
 
@@ -18,6 +19,9 @@ const state = {
   rawRows: [], // matriz de filas del CSV/Excel
   headerRowIdx: 0,
   parsedLineas: [],
+  extHasSaldoCol: false,
+  extFilename: '',
+  extSepDirective: null,
   excepciones: loadJson(LS_EXC, null),
   localLog: loadJson(LS_LOG, []),
   busy: false
@@ -71,10 +75,13 @@ function pad2(v) {
 function parseNumero(val) {
   if (val === null || val === undefined || val === '') return 0;
   if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
-  let s = String(val).trim();
+  let s = String(val).replace(/\u00A0/g, ' ').trim();
   if (!s) return 0;
   let neg = false;
-  if (/^\(.*\)$/.test(s)) { neg = true; s = s.slice(1, -1); }
+  if (/^\(.*\)$/.test(s)) { neg = true; s = s.slice(1, -1).trim(); }
+  // Elimina prefijos/sufijos de moneda (ej. "Bs. -32.500,00" sin dejar el punto de "Bs.")
+  s = s.replace(/^([+\-])?\s*(?:bs\.?|ves|usd|eur|[\$€])\s*/i, (_, sign) => sign || '');
+  s = s.replace(/\s*(?:bs\.?|ves|usd|eur|[\$€])\s*$/i, '');
   s = s.replace(/[^0-9.,\-]/g, '');
   if (!s) return 0;
   if (s.includes('-')) { neg = true; s = s.replace(/-/g, ''); }
@@ -612,14 +619,23 @@ async function submitManual(e) {
 }
 
 /* ==================== PARSER CSV / EXCEL (CON MAPEO) ==================== */
+function extractSepDirective(text) {
+  // Soporta directiva Excel al inicio del archivo: SEP=, | SEP=; | SEP=| | SEP=\t
+  const m = text.match(/^\s*sep=([^\r\n])\s*(?:\r?\n|$)/i);
+  if (!m) return { sep: null, body: text };
+  return { sep: m[1], body: text.slice(m[0].length) };
+}
+
 function detectDelimiter(text) {
   const sample = text.split(/\r?\n/).filter((l) => l.trim()).slice(0, 8).join('\n');
   const counts = {
     ';': (sample.match(/;/g) || []).length,
     ',': (sample.match(/,/g) || []).length,
-    '\t': (sample.match(/\t/g) || []).length
+    '\t': (sample.match(/\t/g) || []).length,
+    '|': (sample.match(/\|/g) || []).length
   };
-  return Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0] || ';';
+  const best = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+  return (best && best[1] > 0) ? best[0] : ';';
 }
 
 function parseCSV(text, delim) {
@@ -657,13 +673,53 @@ function loadSheetJS() {
   });
 }
 
+function getSaldoInicialKey(cuenta, periodo) {
+  return `${LS_SINI_PREFIX}${cuenta}_${periodo}`;
+}
+
+function tryAutoSelectCuentaFromFilename(filename) {
+  const m = String(filename || '').match(/(?:x{2,}|\*{2,}|_)(\d{4})\b/i);
+  if (!m) return false;
+  const last4 = m[1];
+  const sel = $('extCuenta');
+  for (const opt of sel.options) {
+    if (opt.textContent.includes(last4) || opt.value.includes(last4)) {
+      if (sel.value !== opt.value) {
+        sel.value = opt.value;
+        if (!$('extSaldoInicial').dataset.edited) {
+          $('extSaldoInicial').value = '';
+          delete $('extSaldoInicial').dataset.restored;
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+function restoreSavedSaldoInicial(cuenta, periodo) {
+  if (!cuenta || !/^\d{4}-\d{2}$/.test(periodo || '')) return false;
+  const saved = loadJson(getSaldoInicialKey(cuenta, periodo), null);
+  if (saved && saved.saldoInicial !== undefined && saved.saldoInicial !== null && saved.saldoInicial !== '') {
+    if (!$('extSaldoInicial').dataset.edited) {
+      $('extSaldoInicial').value = String(saved.saldoInicial).replace('.', ',');
+      $('extSaldoInicial').dataset.restored = '1';
+      return true;
+    }
+  }
+  return false;
+}
+
 async function handleExtractoFile(file) {
   if (!file) return;
+  state.extFilename = file.name;
+  state.extSepDirective = null;
   $('extFileInfo').textContent = `Leyendo ${file.name}…`;
   try {
     const ext = file.name.split('.').pop().toLowerCase();
     const buf = await file.arrayBuffer();
     let rows = [];
+    let delimInfo = '';
     if (ext === 'xlsx' || ext === 'xls') {
       const XLSX = await loadSheetJS();
       const wb = XLSX.read(buf, { type: 'array', cellDates: false });
@@ -678,18 +734,33 @@ async function handleExtractoFile(file) {
         text = new TextDecoder('windows-1252').decode(buf);
       }
       text = text.replace(/^\uFEFF/, '');
-      const delim = detectDelimiter(text);
-      rows = parseCSV(text, delim);
+      const sepInfo = extractSepDirective(text);
+      state.extSepDirective = sepInfo.sep;
+      const delim = sepInfo.sep || detectDelimiter(sepInfo.body);
+      delimInfo = ` · sep "${delim === '\t' ? 'TAB' : delim}"${sepInfo.sep ? ' (SEP=)' : ''}`;
+      rows = parseCSV(sepInfo.body, delim);
     }
 
     if (rows.length < 2) throw new Error('El archivo no tiene suficientes filas.');
+    tryAutoSelectCuentaFromFilename(file.name);
     state.rawRows = rows;
     state.headerRowIdx = detectHeaderRowIndex(rows);
 
-    $('extFileInfo').textContent = `${file.name} · ${rows.length} fila(s) leídas`;
+    $('extFileInfo').textContent = `${file.name} · ${rows.length} fila(s)${delimInfo}`;
     $('extMapperCard').classList.remove('hidden');
     populateHeaderRowSelect();
-    applyColumnOptionsAndAutoMap();
+    const presetHit = applyColumnOptionsAndAutoMap();
+    // Si el mapeo coincide con el preset guardado o es el formato estándar de 4 columnas, colapsa el detalle
+    const stdOk = $('mapFecha').value !== '' &&
+      (($('mapAmountMode').value === 'one' && $('mapMontoUnico').value !== '') ||
+       ($('mapAmountMode').value === 'two' && ($('mapDebito').value !== '' || $('mapCredito').value !== '')));
+    if (presetHit || stdOk) {
+      $('mapperBody').classList.add('hidden');
+      $('btnToggleMapper').textContent = 'Mostrar';
+    } else {
+      $('mapperBody').classList.remove('hidden');
+      $('btnToggleMapper').textContent = 'Ocultar';
+    }
     reparseExtracto();
   } catch (err) {
     $('extFileInfo').textContent = err.message;
@@ -745,8 +816,10 @@ function applyColumnOptionsAndAutoMap() {
   });
 
   const cuenta = $('extCuenta').value;
+  const headerSig = headers.map(normalizarHeader).join('|');
   const saved = loadJson(LS_MAP_PREFIX + cuenta, null);
-  if (saved && saved.headerCount === headers.length) {
+  let presetHit = false;
+  if (saved && saved.headerCount === headers.length && (!saved.headerSig || saved.headerSig === headerSig)) {
     $('mapFecha').value = saved.fecha;
     $('mapRef').value = saved.ref;
     $('mapDesc').value = saved.desc;
@@ -755,6 +828,7 @@ function applyColumnOptionsAndAutoMap() {
     $('mapCredito').value = saved.credito;
     $('mapMontoUnico').value = saved.montoUnico;
     $('mapSaldo').value = saved.saldo;
+    presetHit = true;
   } else {
     $('mapFecha').value = findColIdx(headers, ['fecha']);
     $('mapRef').value = findColIdx(headers, ['referencia', 'ref', 'comprobante', 'documento']);
@@ -773,6 +847,7 @@ function applyColumnOptionsAndAutoMap() {
     $('mapSaldo').value = findColIdx(headers, ['saldo']);
   }
   toggleAmountModeUI();
+  return presetHit;
 }
 
 function toggleAmountModeUI() {
@@ -835,10 +910,19 @@ function reparseExtracto() {
   }
 
   state.parsedLineas = lineas;
+  state.extHasSaldoCol = iSaldo !== '' && lineas.some((l) => l.saldoDespues !== null);
+  const badgeEl = $('mapSummaryBadge');
+  if (badgeEl) {
+    const modoTxt = mode === 'two' ? '2 cols (D/C)' : '1 col con signo';
+    const saldoTxt = state.extHasSaldoCol ? 'con Saldo' : 'sin Saldo';
+    badgeEl.textContent = `${modoTxt} · ${saldoTxt}`;
+    badgeEl.className = 'pill pill-ok';
+  }
   if (lineas.length > 0) {
     $('extFechaDesde').value = minF;
     $('extFechaHasta').value = maxF;
-    $('extPeriodo').value = minF.slice(0, 7);
+    const periodo = minF.slice(0, 7);
+    $('extPeriodo').value = periodo;
 
     // Auto-sugerir saldo inicial y final si hay columna Saldo después
     const first = lineas[0];
@@ -850,10 +934,14 @@ function reparseExtracto() {
       if (!$('extSaldoInicial').dataset.edited) {
         const sugIni = round2(cronoFirst.saldoDespues - cronoFirst.credito + cronoFirst.debito);
         $('extSaldoInicial').value = String(sugIni).replace('.', ',');
+        delete $('extSaldoInicial').dataset.restored;
       }
       if (!$('extSaldoFinal').dataset.edited) {
         $('extSaldoFinal').value = String(cronoLast.saldoDespues).replace('.', ',');
       }
+    } else {
+      // CSV sin columna Saldo (ej. Banesco): recupera Saldo Inicial guardado del mes
+      restoreSavedSaldoInicial($('extCuenta').value, periodo);
     }
   }
 
@@ -872,20 +960,72 @@ function reparseExtracto() {
   updateControl1Preview(sumCre, sumDeb);
 }
 
+function countSameRefDebitPairs(lineas) {
+  const byKey = new Map();
+  for (const l of lineas) {
+    if (l.debito > 0 && l.referencia) {
+      const k = `${l.fecha}|${l.referencia}`;
+      if (!byKey.has(k)) byKey.set(k, []);
+      byKey.get(k).push(l);
+    }
+  }
+  let labeledCom = 0;
+  let sameDescPairs = 0;
+  for (const grp of byKey.values()) {
+    if (grp.length < 2) continue;
+    const descs = grp.map((x) => normalizarHeader(x.descripcion));
+    const hasComLabel = descs.some((d) => /\bcom\b|comision/.test(d));
+    if (hasComLabel) {
+      labeledCom++;
+    } else if (descs[0] === descs[1] && descs[0].includes('pago movil')) {
+      sameDescPairs++;
+    }
+  }
+  return { labeledCom, sameDescPairs };
+}
+
 function updateControl1Preview(sumCreIn = null, sumDebIn = null) {
   const sumCre = sumCreIn !== null ? sumCreIn : round2(state.parsedLineas.reduce((a, l) => a + l.credito, 0));
   const sumDeb = sumDebIn !== null ? sumDebIn : round2(state.parsedLineas.reduce((a, l) => a + l.debito, 0));
-  const sIni = round2(parseNumero($('extSaldoInicial').value));
-  const sFin = round2(parseNumero($('extSaldoFinal').value));
-  const esperado = round2(sIni + sumCre - sumDeb);
+  const neto = round2(sumCre - sumDeb);
+  const rawIni = $('extSaldoInicial').value.trim();
+  const rawFin = $('extSaldoFinal').value.trim();
+  const hasIni = rawIni !== '';
+  const hasFin = rawFin !== '';
+  const sIni = hasIni ? round2(parseNumero(rawIni)) : 0;
+  const sFin = hasFin ? round2(parseNumero(rawFin)) : 0;
+  const esperado = round2(sIni + neto);
   const diff = round2(sFin - esperado);
-  const ok = Math.abs(diff) <= 0.001;
+  const ok = hasIni && hasFin && Math.abs(diff) <= 0.001;
+
+  let statusLine;
+  if (!hasIni || !hasFin) {
+    const falta = !hasIni && !hasFin
+      ? 'Ingresa Saldo inicial y Saldo final del banco'
+      : (!hasIni ? 'Ingresa Saldo inicial (día 1 del mes)' : 'Ingresa Saldo final actual del banco');
+    statusLine = `<span class="pill pill-warn">${falta}</span>`;
+  } else {
+    statusLine = `<span class="pill ${ok ? 'pill-ok' : 'pill-err'}">${ok ? 'Control 1 OK' : 'Desfase ' + fmtMoney(diff, 'Bs')}</span>`;
+  }
+
+  const notas = [];
+  if ($('extSaldoInicial').dataset.restored === '1') {
+    notas.push('Saldo inicial recuperado del último cierre de este mes (verifícalo si cambiaste de mes).');
+  }
+  if (!state.extHasSaldoCol) {
+    notas.push('Este CSV no incluye columna Saldo: escribe el Saldo final que ves en el banco para validar Control 1.');
+  }
+  const { labeledCom, sameDescPairs } = countSameRefDebitPairs(state.parsedLineas);
+  if (sameDescPairs > 0) {
+    notas.push(`Aviso: ${sameDescPairs} par(es) de Pago Móvil comparten fecha, referencia y descripción (monto + comisión sin etiqueta "Com").`);
+  } else if (labeledCom > 0) {
+    notas.push(`Detectados ${labeledCom} par(es) Pago Móvil + comisión etiquetada.`);
+  }
 
   $('extCheckBox').innerHTML = `
-    <div><strong>${state.parsedLineas.length} línea(s)</strong> · Créditos: <strong>+${fmtMoney(sumCre, 'Bs')}</strong> · Débitos: <strong>-${fmtMoney(sumDeb, 'Bs')}</strong></div>
-    <div style="margin-top:4px;">Esperado: <strong>${fmtMoney(esperado, 'Bs')}</strong> · Banco: <strong>${fmtMoney(sFin, 'Bs')}</strong> ·
-      <span class="pill ${ok ? 'pill-ok' : 'pill-err'}">${ok ? 'Control 1 OK' : 'Desfase ' + fmtMoney(diff, 'Bs')}</span>
-    </div>
+    <div><strong>${state.parsedLineas.length} línea(s)</strong> · Créditos: <strong>+${fmtMoney(sumCre, 'Bs')}</strong> · Débitos: <strong>-${fmtMoney(sumDeb, 'Bs')}</strong> · Neto: <strong>${neto >= 0 ? '+' : ''}${fmtMoney(neto, 'Bs')}</strong></div>
+    <div style="margin-top:4px;">Esperado: <strong>${hasIni ? fmtMoney(esperado, 'Bs') : '—'}</strong> · Banco: <strong>${hasFin ? fmtMoney(sFin, 'Bs') : '—'}</strong> · ${statusLine}</div>
+    ${notas.map((n) => `<div class="muted" style="margin-top:4px;">• ${esc(n)}</div>`).join('')}
   `;
 }
 
@@ -897,9 +1037,15 @@ async function importarExtracto() {
   const periodo = $('extPeriodo').value;
   if (!/^\d{4}-\d{2}$/.test(periodo)) return toast('Indica un periodo válido (YYYY-MM)', 'err');
 
+  if ($('extSaldoInicial').value.trim() === '' || $('extSaldoFinal').value.trim() === '') {
+    return toast('Ingresa Saldo inicial y Saldo final del banco (Bs) antes de importar', 'warn');
+  }
+
+  const headerRow = state.rawRows[state.headerRowIdx] || [];
   if ($('mapSavePreset').checked) {
     saveJson(LS_MAP_PREFIX + cuenta, {
-      headerCount: (state.rawRows[state.headerRowIdx] || []).length,
+      headerCount: headerRow.length,
+      headerSig: headerRow.map(normalizarHeader).join('|'),
       fecha: $('mapFecha').value,
       ref: $('mapRef').value,
       desc: $('mapDesc').value,
@@ -911,6 +1057,9 @@ async function importarExtracto() {
     });
   }
 
+  const saldoInicialNum = round2(parseNumero($('extSaldoInicial').value));
+  const saldoFinalNum = round2(parseNumero($('extSaldoFinal').value));
+
   state.busy = true;
   $('btnImportarExtracto').disabled = true;
   $('btnImportarExtracto').textContent = 'Importando y auditando…';
@@ -921,8 +1070,8 @@ async function importarExtracto() {
       periodo,
       fechaDesde: $('extFechaDesde').value,
       fechaHasta: $('extFechaHasta').value,
-      saldoInicial: round2(parseNumero($('extSaldoInicial').value)),
-      saldoFinalBanco: round2(parseNumero($('extSaldoFinal').value)),
+      saldoInicial: saldoInicialNum,
+      saldoFinalBanco: saldoFinalNum,
       lineas: state.parsedLineas
     });
 
@@ -931,6 +1080,13 @@ async function importarExtracto() {
       toast('Importación bloqueada por Control 1', 'err');
       return;
     }
+
+    // Guarda Saldo inicial del mes para que mañana no tengas que reescribirlo
+    saveJson(getSaldoInicialKey(cuenta, periodo), {
+      saldoInicial: saldoInicialNum,
+      updatedAt: todayISO()
+    });
+    delete $('extSaldoInicial').dataset.restored;
 
     state.excepciones = {
       cuenta,
@@ -1266,11 +1422,29 @@ function bindEvents() {
   // Extracto CSV/Excel
   $('inputExtracto').addEventListener('change', (e) => {
     delete $('extSaldoInicial').dataset.edited;
+    delete $('extSaldoInicial').dataset.restored;
     delete $('extSaldoFinal').dataset.edited;
+    $('extSaldoFinal').value = '';
     handleExtractoFile(e.target.files[0]);
   });
   $('extCuenta').addEventListener('change', () => {
-    if (state.rawRows.length) { applyColumnOptionsAndAutoMap(); reparseExtracto(); }
+    delete $('extSaldoInicial').dataset.edited;
+    delete $('extSaldoInicial').dataset.restored;
+    $('extSaldoInicial').value = '';
+    if (state.rawRows.length) {
+      applyColumnOptionsAndAutoMap();
+      reparseExtracto();
+    } else {
+      restoreSavedSaldoInicial($('extCuenta').value, $('extPeriodo').value);
+    }
+  });
+  $('extPeriodo').addEventListener('change', () => {
+    if (!$('extSaldoInicial').dataset.edited) {
+      delete $('extSaldoInicial').dataset.restored;
+      $('extSaldoInicial').value = '';
+      restoreSavedSaldoInicial($('extCuenta').value, $('extPeriodo').value);
+      updateControl1Preview();
+    }
   });
   $('btnToggleMapper').addEventListener('click', () => {
     const hidden = $('mapperBody').classList.toggle('hidden');
@@ -1285,7 +1459,7 @@ function bindEvents() {
   ['mapFecha', 'mapRef', 'mapDesc', 'mapDebito', 'mapCredito', 'mapMontoUnico', 'mapSaldo'].forEach((id) => {
     $(id).addEventListener('change', reparseExtracto);
   });
-  $('extSaldoInicial').addEventListener('input', () => { $('extSaldoInicial').dataset.edited = '1'; updateControl1Preview(); });
+  $('extSaldoInicial').addEventListener('input', () => { $('extSaldoInicial').dataset.edited = '1'; delete $('extSaldoInicial').dataset.restored; updateControl1Preview(); });
   $('extSaldoFinal').addEventListener('input', () => { $('extSaldoFinal').dataset.edited = '1'; updateControl1Preview(); });
   $('btnImportarExtracto').addEventListener('click', importarExtracto);
 

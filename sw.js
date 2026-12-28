@@ -1,4 +1,4 @@
-const CACHE_STATIC = 'conciliacion-static-v1';
+const CACHE_STATIC = 'conciliacion-static-v2';
 const CACHE_SHARED = 'conciliacion-shared-v1';
 const SHARED_KEY = new URL('./__shared_receipt__', self.registration.scope).href;
 
