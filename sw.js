@@ -1,4 +1,6 @@
-const CACHE_STATIC = 'conciliacion-static-v2';
+'use strict';
+
+const CACHE_STATIC = 'conciliacion-static-v3';
 const CACHE_SHARED = 'conciliacion-shared-v1';
 const SHARED_KEY = new URL('./__shared_receipt__', self.registration.scope).href;
 
@@ -26,13 +28,15 @@ self.addEventListener('install', (event) => {
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
-        keys
-          .filter((k) => k !== CACHE_STATIC && k !== CACHE_SHARED)
-          .map((k) => caches.delete(k))
+    caches.keys()
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((k) => k !== CACHE_STATIC && k !== CACHE_SHARED)
+            .map((k) => caches.delete(k))
+        )
       )
-    ).then(() => self.clients.claim())
+      .then(() => self.clients.claim())
   );
 });
 
@@ -79,10 +83,11 @@ self.addEventListener('fetch', (event) => {
 
   // Recursos estáticos del mismo origen: network-first con respaldo en cache
   if (url.origin === self.location.origin) {
+    const isSharedNav = req.mode === 'navigate' && url.searchParams.get('shared') === '1';
     event.respondWith(
       fetch(req)
         .then((res) => {
-          if (res && res.status === 200 && res.type === 'basic') {
+          if (res && res.status === 200 && res.type === 'basic' && !isSharedNav) {
             const copy = res.clone();
             caches.open(CACHE_STATIC).then((c) => c.put(req, copy));
           }

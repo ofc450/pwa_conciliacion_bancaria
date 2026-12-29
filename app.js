@@ -5,6 +5,7 @@ const LS_CFG = 'cb_api_config_v1';
 const LS_MAP_PREFIX = 'cb_colmap_v1_';
 const LS_EXC = 'cb_excepciones_v1';
 const LS_LOG = 'cb_local_log_v1';
+const LS_SINI_PREFIX = 'cb_sini_v1_';
 const SHARED_CACHE = 'conciliacion-shared-v1';
 const SHARED_KEY_URL = new URL('./__shared_receipt__', location.origin + location.pathname).href;
 
@@ -19,6 +20,11 @@ const state = {
   rawRows: [], // matriz de filas del CSV/Excel
   headerRowIdx: 0,
   parsedLineas: [],
+  extFilename: '',
+  extSepDirective: null,
+  extHasSaldoCol: false,
+  dualAmountCount: 0,
+  lineasIgnoradasCero: 0,
   excepciones: loadJson(LS_EXC, null),
   localLog: loadJson(LS_LOG, []),
   busy: false
@@ -71,23 +77,37 @@ function fmtInputDecimal(n) {
   return round2(n).toFixed(2).replace('.', ',');
 }
 
+function pad2(v) {
+  return String(Number(v)).padStart(2, '0');
+}
+
 function todayISO() {
   const d = new Date();
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 }
 
-function pad2(v) {
-  return String(Number(v)).padStart(2, '0');
+function periodoAnterior(periodo) {
+  if (!/^\d{4}-\d{2}$/.test(String(periodo || ''))) return '';
+  let y = Number(periodo.slice(0, 4));
+  let m = Number(periodo.slice(5, 7)) - 1;
+  if (m === 0) { m = 12; y--; }
+  return `${y}-${pad2(m)}`;
+}
+
+function getSaldoInicialKey(cuenta, periodo) {
+  return `${LS_SINI_PREFIX}${cuenta}_${periodo}`;
 }
 
 function parseNumero(val) {
   if (val === null || val === undefined || val === '') return 0;
   if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
-  let s = String(val).trim();
+  let s = String(val).replace(/\u00A0/g, ' ').trim();
   if (!s) return 0;
   let neg = false;
-  if (/^\(.*\)$/.test(s)) { neg = true; s = s.slice(1, -1); }
-  s = s.replace(/\b(?:bs(?:\.[sd])?|ves|usd)\b\.?|\$/gi, '');
+  if (/^\(.*\)$/.test(s)) { neg = true; s = s.slice(1, -1).trim(); }
+  // Elimina prefijos/sufijos de moneda (ej. "Bs. -32.500,00" o "Bs.\u00A048.360,17") sin dejar el punto de "Bs."
+  s = s.replace(/^([+\-])?\s*(?:bs(?:[fd]|\.[sd])?\.?|ves|usd|eur|[\$€])\s*/i, (_, sign) => sign || '');
+  s = s.replace(/\s*(?:bs(?:[fd]|\.[sd])?\.?|ves|usd|eur|[\$€])\s*$/i, '');
   s = s.replace(/[^0-9.,\-]/g, '');
   if (!s) return 0;
   if (s.includes('-')) { neg = true; s = s.replace(/-/g, ''); }
@@ -124,20 +144,20 @@ function normalizarFechaISO(val) {
     return `${val.getUTCFullYear()}-${pad2(val.getUTCMonth() + 1)}-${pad2(val.getUTCDate())}`;
   }
   if (typeof val === 'number' && val > 20000 && val < 80000) {
-    // Número de serie de Excel (base 1899-12-30 en UTC para evitar desfases)
-    const utcMs = Date.UTC(1899, 11, 30) + Math.round(val) * 86400000;
+    // Número de serie de Excel (base 1899-12-30 en UTC; floor evita adelantar un día cuando trae hora)
+    const utcMs = Date.UTC(1899, 11, 30) + Math.floor(val) * 86400000;
     const d = new Date(utcMs);
     return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
   }
   const s = String(val).trim();
   let m;
-  if ((m = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/))) {
+  if ((m = s.match(/^(\d{4})[\/.\-](\d{1,2})[\/.\-](\d{1,2})/))) {
     return isValidYMD(m[1], m[2], m[3]) ? `${m[1]}-${pad2(m[2])}-${pad2(m[3])}` : '';
   }
-  if ((m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/))) {
+  if ((m = s.match(/^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4})/))) {
     return isValidYMD(m[3], m[2], m[1]) ? `${m[3]}-${pad2(m[2])}-${pad2(m[1])}` : '';
   }
-  if ((m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2})$/))) {
+  if ((m = s.match(/^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{2})$/))) {
     const yy = Number(m[3]);
     const yyyy = yy >= 70 ? 1900 + yy : 2000 + yy;
     return isValidYMD(yyyy, m[2], m[1]) ? `${yyyy}-${pad2(m[2])}-${pad2(m[1])}` : '';
@@ -265,6 +285,7 @@ async function refreshResumen(silent = false) {
     populateSelects();
     renderResumen();
     renderExcepciones();
+    if (state.parsedLineas.length) updateControl1Preview();
     setStatus(`Conectado · ${res.data.fechaServidor}`);
     if (!silent) toast('Datos actualizados', 'ok');
   } catch (err) {
@@ -331,9 +352,24 @@ function renderResumen() {
     const mon = c.moneda === 'VES' ? 'Bs' : (c.moneda || 'Bs');
     const usd = tasa > 0 ? fmtMoney(c.saldoBancarioConfirmado / tasa, 'USD') : '—';
     const lote = c.ultimoLote;
+    const loteVal = c.ultimoLoteValido;
     const loteBadge = lote
       ? `<span class="pill ${pillClassForEstado(lote.estado)}">${esc(lote.idLote)} · ${esc(lote.estado)}</span>`
       : '<span class="pill pill-muted">Sin lotes</span>';
+
+    const baseHtml = c.fechaSaldoInicial
+      ? `<div class="small muted">Base inicial: ${fmtMoney(c.saldoInicial, mon)} (${esc(c.fechaSaldoInicial)})</div>`
+      : '';
+
+    let cierreHtml = '';
+    if (lote && lote.estado === 'Bloqueado') {
+      cierreHtml = `<div class="small muted" style="margin-top:8px;">Último intento bloqueado (${esc(lote.periodo)}): dif. ${fmtMoney(lote.diferenciaBs, mon)} · ${Number(lote.alertasCount) || 0} alerta(s)</div>`;
+      if (loteVal) {
+        cierreHtml += `<div class="small muted">Último cierre válido (${esc(loteVal.periodo)} · ${esc(loteVal.idLote)}): saldo banco ${fmtMoney(loteVal.saldoFinalBanco, mon)} · dif. ${fmtMoney(loteVal.diferenciaBs, mon)}</div>`;
+      }
+    } else if (lote) {
+      cierreHtml = `<div class="small muted" style="margin-top:8px;">Último cierre (${esc(lote.periodo)}): saldo banco ${fmtMoney(lote.saldoFinalBanco, mon)} · dif. ${fmtMoney(lote.diferenciaBs, mon)} · ${Number(lote.alertasCount) || 0} alerta(s)</div>`;
+    }
 
     return `
       <div class="card">
@@ -348,6 +384,7 @@ function renderResumen() {
           <div class="kpi-label">Saldo bancario confirmado (solo Movimientos)</div>
           <div class="balance-main">${fmtMoney(c.saldoBancarioConfirmado, mon)}</div>
           <div class="small muted">Ref. USD: ${usd}</div>
+          ${baseHtml}
         </div>
         <div class="kpi-grid">
           <div class="kpi-box">
@@ -367,7 +404,7 @@ function renderResumen() {
             <div class="kpi-value ${c.sinPrecargaCount > 0 ? 'warn' : ''}">${c.sinPrecargaCount}</div>
           </div>
         </div>
-        ${lote ? `<div class="small muted" style="margin-top:8px;">Último cierre (${esc(lote.periodo)}): dif. ${fmtMoney(lote.diferenciaBs, mon)} · ${Number(lote.alertasCount) || 0} alerta(s)</div>` : ''}
+        ${cierreHtml}
       </div>
     `;
   }).join('');
@@ -564,9 +601,10 @@ async function submitPrecarga(e, forceDup = false) {
   $('btnGuardarPrecarga').textContent = 'Guardando…';
 
   let reintentarForzado = false;
+  const prevCuenta = $('prcCuenta').value;
   try {
     const payload = {
-      cuenta: $('prcCuenta').value,
+      cuenta: prevCuenta,
       tipo: $('prcTipo').value,
       montoBs,
       fechaOperacionEst: $('prcFecha').value,
@@ -602,6 +640,7 @@ async function submitPrecarga(e, forceDup = false) {
     });
     toast(`Precarga ${d.idPrecarga} guardada (límite ${d.fechaLimiteRevision})`, 'ok');
     $('formPrecarga').reset();
+    if (prevCuenta) $('prcCuenta').value = prevCuenta;
     $('prcFecha').value = todayISO();
     clearImage();
     filterCategorias('prcCategoria', $('prcTipo').value);
@@ -630,11 +669,12 @@ async function submitManual(e) {
   $('btnGuardarManual').disabled = true;
   $('btnGuardarManual').textContent = 'Registrando…';
 
+  const prevCuenta = $('manCuenta').value;
   try {
     const comisionManualBs = round2(parseNumero($('manComision').value));
     const tasaBcv = parseNumero($('manTasaBcv').value);
     const payload = {
-      cuenta: $('manCuenta').value,
+      cuenta: prevCuenta,
       tipo: $('manTipo').value,
       montoBs,
       fechaOperacion: $('manFecha').value,
@@ -658,6 +698,7 @@ async function submitManual(e) {
     });
     toast(`Movimiento ${d.idMov} registrado`, 'ok');
     $('formManual').reset();
+    if (prevCuenta) $('manCuenta').value = prevCuenta;
     $('manFecha').value = todayISO();
     populateSelects();
     refreshResumen(true);
@@ -671,14 +712,23 @@ async function submitManual(e) {
 }
 
 /* ==================== PARSER CSV / EXCEL (CON MAPEO) ==================== */
+function extractSepDirective(text) {
+  // Soporta directiva Excel al inicio del archivo: SEP=, | SEP=; | SEP=| | SEP=\t
+  const m = text.match(/^\s*sep=([^\r\n])\s*(?:\r?\n|$)/i);
+  if (!m) return { sep: null, body: text };
+  return { sep: m[1], body: text.slice(m[0].length) };
+}
+
 function detectDelimiter(text) {
   const sample = text.split(/\r?\n/).filter((l) => l.trim()).slice(0, 8).join('\n');
   const counts = {
     ';': (sample.match(/;/g) || []).length,
     ',': (sample.match(/,/g) || []).length,
-    '\t': (sample.match(/\t/g) || []).length
+    '\t': (sample.match(/\t/g) || []).length,
+    '|': (sample.match(/\|/g) || []).length
   };
-  return Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0] || ';';
+  const best = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+  return (best && best[1] > 0) ? best[0] : ';';
 }
 
 function parseCSV(text, delim) {
@@ -716,13 +766,42 @@ function loadSheetJS() {
   });
 }
 
+function tryAutoSelectCuentaFromFilename(filename) {
+  const m = String(filename || '').match(/(?:x{2,}|\*{2,}|_)(\d{4})\b/i);
+  if (!m) return false;
+  const last4 = m[1];
+  const sel = $('extCuenta');
+  for (const opt of sel.options) {
+    if (opt.textContent.includes(last4) || opt.value.includes(last4)) {
+      if (sel.value !== opt.value) {
+        sel.value = opt.value;
+        limpiarSaldosManuales(false);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+function restoreSavedSaldoInicialLocal(cuenta, periodo) {
+  if (!cuenta || !/^\d{4}-\d{2}$/.test(periodo || '')) return null;
+  const saved = loadJson(getSaldoInicialKey(cuenta, periodo), null);
+  if (saved && saved.saldoInicial !== undefined && saved.saldoInicial !== null && saved.saldoInicial !== '') {
+    return round2(parseNumero(saved.saldoInicial));
+  }
+  return null;
+}
+
 async function handleExtractoFile(file) {
   if (!file) return;
+  state.extFilename = file.name;
+  state.extSepDirective = null;
   $('extFileInfo').textContent = `Leyendo ${file.name}…`;
   try {
     const ext = file.name.split('.').pop().toLowerCase();
     const buf = await file.arrayBuffer();
     let rows = [];
+    let delimInfo = '';
     if (ext === 'xlsx' || ext === 'xls') {
       const XLSX = await loadSheetJS();
       const wb = XLSX.read(buf, { type: 'array', cellDates: false });
@@ -737,18 +816,32 @@ async function handleExtractoFile(file) {
         text = new TextDecoder('windows-1252').decode(buf);
       }
       text = text.replace(/^\uFEFF/, '');
-      const delim = detectDelimiter(text);
-      rows = parseCSV(text, delim);
+      const sepInfo = extractSepDirective(text);
+      state.extSepDirective = sepInfo.sep;
+      const delim = sepInfo.sep || detectDelimiter(sepInfo.body);
+      delimInfo = ` · sep "${delim === '\t' ? 'TAB' : delim}"${sepInfo.sep ? ' (SEP=)' : ''}`;
+      rows = parseCSV(sepInfo.body, delim);
     }
 
     if (rows.length < 2) throw new Error('El archivo no tiene suficientes filas.');
+    tryAutoSelectCuentaFromFilename(file.name);
     state.rawRows = rows;
     state.headerRowIdx = detectHeaderRowIndex(rows);
 
-    $('extFileInfo').textContent = `${file.name} · ${rows.length} fila(s) leídas`;
+    $('extFileInfo').textContent = `${file.name} · ${rows.length} fila(s)${delimInfo}`;
     $('extMapperCard').classList.remove('hidden');
     populateHeaderRowSelect();
-    applyColumnOptionsAndAutoMap();
+    const presetHit = applyColumnOptionsAndAutoMap();
+    const stdOk = $('mapFecha').value !== '' &&
+      (($('mapAmountMode').value === 'one' && $('mapMontoUnico').value !== '') ||
+       ($('mapAmountMode').value === 'two' && ($('mapDebito').value !== '' || $('mapCredito').value !== '')));
+    if (presetHit || stdOk) {
+      $('mapperBody').classList.add('hidden');
+      $('btnToggleMapper').textContent = 'Mostrar';
+    } else {
+      $('mapperBody').classList.remove('hidden');
+      $('btnToggleMapper').textContent = 'Ocultar';
+    }
     reparseExtracto();
   } catch (err) {
     $('extFileInfo').textContent = err.message;
@@ -804,8 +897,10 @@ function applyColumnOptionsAndAutoMap() {
   });
 
   const cuenta = $('extCuenta').value;
+  const headerSig = headers.map(normalizarHeader).join('|');
   const saved = loadJson(LS_MAP_PREFIX + cuenta, null);
-  if (saved && saved.headerCount === headers.length) {
+  let presetHit = false;
+  if (saved && saved.headerCount === headers.length && (!saved.headerSig || saved.headerSig === headerSig)) {
     $('mapFecha').value = saved.fecha || '';
     $('mapRef').value = saved.ref || '';
     $('mapDesc').value = saved.desc || '';
@@ -814,6 +909,7 @@ function applyColumnOptionsAndAutoMap() {
     $('mapCredito').value = saved.credito || '';
     $('mapMontoUnico').value = saved.montoUnico || '';
     $('mapSaldo').value = saved.saldo || '';
+    presetHit = true;
   } else {
     $('mapFecha').value = findColIdx(headers, ['fecha']);
     $('mapRef').value = findColIdx(headers, ['referencia', 'ref', 'comprobante', 'documento']);
@@ -832,6 +928,7 @@ function applyColumnOptionsAndAutoMap() {
     $('mapSaldo').value = findColIdx(headers, ['saldo']);
   }
   toggleAmountModeUI();
+  return presetHit;
 }
 
 function toggleAmountModeUI() {
@@ -840,21 +937,172 @@ function toggleAmountModeUI() {
   $('oneColWrap').classList.toggle('hidden', two);
 }
 
-function detectarAscendente(lineas) {
-  let ascScore = 0;
-  let descScore = 0;
-  for (let i = 1; i < lineas.length; i++) {
-    const prev = lineas[i - 1];
-    const curr = lineas[i];
-    if (prev.saldoDespues === null || curr.saldoDespues === null) continue;
-    const predAsc = round2(prev.saldoDespues + curr.credito - curr.debito);
-    const predDesc = round2(curr.saldoDespues + prev.credito - prev.debito);
-    if (Math.abs(curr.saldoDespues - predAsc) <= 0.02) ascScore++;
-    if (Math.abs(prev.saldoDespues - predDesc) <= 0.02) descScore++;
+/* ====== HELPERS DE SALDOS Y ORDEN CRONOLÓGICO (ESPEJO DE 02_Core.gs) ====== */
+function tieneValorSaldo(v) {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function contarContinuidadLocal(arr) {
+  let prev = null;
+  let ok = 0;
+  let total = 0;
+  let primerSalto = null;
+  for (let i = 0; i < arr.length; i++) {
+    const l = arr[i];
+    if (!tieneValorSaldo(l.saldoDespues)) continue;
+    if (prev !== null) {
+      total++;
+      const esperado = round2(prev + l.credito - l.debito);
+      if (Math.abs(round2(l.saldoDespues - esperado)) <= 0.01) {
+        ok++;
+      } else if (!primerSalto) {
+        primerSalto = {
+          indice: i + 1,
+          fecha: l.fecha,
+          esperado,
+          reportado: l.saldoDespues
+        };
+      }
+    }
+    prev = l.saldoDespues;
   }
-  if (ascScore > descScore) return true;
-  if (descScore > ascScore) return false;
-  return lineas[0].fecha <= lineas[lineas.length - 1].fecha;
+  return { ok, total, primerSalto };
+}
+
+function ordenarExtractoCronologicoLocal(lineas) {
+  const conIdx = lineas.map((l, i) => ({ l, i }));
+
+  const asc = conIdx.slice().sort((a, b) => {
+    if (a.l.fecha !== b.l.fecha) return a.l.fecha < b.l.fecha ? -1 : 1;
+    return a.i - b.i;
+  }).map((x) => x.l);
+
+  const desc = conIdx.slice().sort((a, b) => {
+    if (a.l.fecha !== b.l.fecha) return a.l.fecha < b.l.fecha ? -1 : 1;
+    return b.i - a.i;
+  }).map((x) => x.l);
+
+  const cAsc = contarContinuidadLocal(asc);
+  const cDesc = contarContinuidadLocal(desc);
+  if (cDesc.ok > cAsc.ok) {
+    return { lineas: desc, direccion: 'desc', continuidad: cDesc };
+  }
+  return { lineas: asc, direccion: 'asc', continuidad: cAsc };
+}
+
+function resolverSaldosExtractoLocal(lineas) {
+  if (!lineas.length) return { tieneSaldo: false };
+  const ordRes = ordenarExtractoCronologicoLocal(lineas);
+  const ord = ordRes.lineas;
+
+  let firstIdx = -1;
+  let lastIdx = -1;
+  for (let i = 0; i < ord.length; i++) {
+    if (tieneValorSaldo(ord[i].saldoDespues)) {
+      if (firstIdx === -1) firstIdx = i;
+      lastIdx = i;
+    }
+  }
+  if (firstIdx === -1) {
+    return { tieneSaldo: false, direccion: ordRes.direccion };
+  }
+
+  let sIni = round2(ord[firstIdx].saldoDespues - ord[firstIdx].credito + ord[firstIdx].debito);
+  for (let i = firstIdx - 1; i >= 0; i--) {
+    sIni = round2(sIni - ord[i].credito + ord[i].debito);
+  }
+
+  let sFin = round2(ord[lastIdx].saldoDespues);
+  for (let i = lastIdx + 1; i < ord.length; i++) {
+    sFin = round2(sFin + ord[i].credito - ord[i].debito);
+  }
+
+  const cont = ordRes.continuidad;
+  return {
+    tieneSaldo: true,
+    saldoInicial: sIni,
+    saldoFinal: sFin,
+    direccion: ordRes.direccion,
+    continuidadOk: cont.ok,
+    continuidadTotal: cont.total,
+    saltoInterno: cont.total > 0 && cont.ok < cont.total,
+    primerSalto: cont.primerSalto
+  };
+}
+
+function resolverSaldoInicialSistemaLocal(cuentaId, periodo, fechaDesde) {
+  const c = (state.resumen?.cuentas || []).find((x) => x.idCuenta === cuentaId);
+  if (!c || !periodo || !fechaDesde) return { valor: null, origen: '', loteRef: null };
+  const esInicioMes = fechaDesde === `${periodo}-01`;
+  const prevPer = periodoAnterior(periodo);
+  const cierres = Object.values(c.cierresPorPeriodo || {});
+  const prevLote = cierres.find((l) => l.periodo === prevPer) || null;
+  let bestLote = null;
+  let bestHasta = '';
+  if (!esInicioMes) {
+    cierres.forEach((l) => {
+      if (l.fechaHasta && l.fechaHasta < fechaDesde && (!bestLote || l.fechaHasta >= bestHasta)) {
+        bestHasta = l.fechaHasta;
+        bestLote = l;
+      }
+    });
+  }
+  if (esInicioMes && prevLote) {
+    return {
+      valor: round2(prevLote.saldoFinalBanco),
+      origen: `Cierre ${prevLote.periodo} (${prevLote.idLote})`,
+      loteRef: prevLote
+    };
+  }
+  if (!esInicioMes && bestLote) {
+    return {
+      valor: round2(bestLote.saldoFinalBanco),
+      origen: `Cierre previo al ${bestLote.fechaHasta} (${bestLote.idLote})`,
+      loteRef: bestLote
+    };
+  }
+  if (c.fechaSaldoInicial && fechaDesde === c.fechaSaldoInicial) {
+    return {
+      valor: round2(c.saldoInicial),
+      origen: `Saldo_Inicial de Cuentas (base ${c.fechaSaldoInicial})`,
+      loteRef: null
+    };
+  }
+  return { valor: null, origen: '', loteRef: null };
+}
+
+function countSameRefDebitPairs(lineas) {
+  const byKey = new Map();
+  for (const l of lineas) {
+    if (l.debito > 0 && l.referencia) {
+      const k = `${l.fecha}|${l.referencia}`;
+      if (!byKey.has(k)) byKey.set(k, []);
+      byKey.get(k).push(l);
+    }
+  }
+  let labeledCom = 0;
+  let sameDescPairs = 0;
+  for (const grp of byKey.values()) {
+    if (grp.length < 2) continue;
+    const descs = grp.map((x) => normalizarHeader(x.descripcion));
+    const hasComLabel = descs.some((d) => /\bcom\b|comision/.test(d));
+    if (hasComLabel) {
+      labeledCom++;
+    } else if (descs[0] === descs[1] && descs[0].includes('pago movil')) {
+      sameDescPairs++;
+    }
+  }
+  return { labeledCom, sameDescPairs };
+}
+
+function limpiarSaldosManuales(showToast = false) {
+  $('extSaldoInicial').value = '';
+  $('extSaldoFinal').value = '';
+  delete $('extSaldoInicial').dataset.edited;
+  delete $('extSaldoFinal').dataset.edited;
+  delete $('extSaldoInicial').dataset.restored;
+  if (state.rawRows.length) updateControl1Preview();
+  if (showToast) toast('Saldos en modo automático', 'ok');
 }
 
 function reparseExtracto() {
@@ -872,6 +1120,8 @@ function reparseExtracto() {
   let sumCre = 0;
   let minF = '9999-99-99';
   let maxF = '0000-00-00';
+  let dualAmountCount = 0;
+  let ignoradasCero = 0;
 
   if (iFecha !== '') {
     for (let r = state.headerRowIdx + 1; r < state.rawRows.length; r++) {
@@ -884,15 +1134,20 @@ function reparseExtracto() {
       if (mode === 'two') {
         debito = iDeb !== '' ? round2(Math.abs(parseNumero(row[Number(iDeb)]))) : 0;
         credito = iCre !== '' ? round2(Math.abs(parseNumero(row[Number(iCre)]))) : 0;
+        if (debito > 0 && credito > 0) dualAmountCount++;
       } else if (iUni !== '') {
         const m = round2(parseNumero(row[Number(iUni)]));
         if (m < 0) debito = Math.abs(m);
         else if (m > 0) credito = m;
       }
-      if (debito === 0 && credito === 0) continue;
+      if (debito === 0 && credito === 0) {
+        ignoradasCero++;
+        continue;
+      }
 
       const rawSaldo = iSaldo !== '' ? row[Number(iSaldo)] : '';
-      const hasSaldo = rawSaldo !== '' && rawSaldo !== null && rawSaldo !== undefined;
+      const hasSaldo = rawSaldo !== '' && rawSaldo !== null && rawSaldo !== undefined &&
+        (typeof rawSaldo === 'number' ? Number.isFinite(rawSaldo) : /[0-9]/.test(String(rawSaldo)));
       const saldoDespues = hasSaldo ? round2(parseNumero(rawSaldo)) : null;
 
       lineas.push({
@@ -911,31 +1166,17 @@ function reparseExtracto() {
   }
 
   state.parsedLineas = lineas;
+  state.extHasSaldoCol = iSaldo !== '' && lineas.some((l) => l.saldoDespues !== null);
+  state.dualAmountCount = dualAmountCount;
+  state.lineasIgnoradasCero = ignoradasCero;
+
   if (lineas.length > 0) {
     $('extFechaDesde').value = minF;
     $('extFechaHasta').value = maxF;
     $('extPeriodo').value = minF.slice(0, 7);
-
-    // Auto-sugerir saldo inicial y final detectando orden real por saldo corriente
-    const first = lineas[0];
-    const last = lineas[lineas.length - 1];
-    if (first.saldoDespues !== null && last.saldoDespues !== null) {
-      const asc = detectarAscendente(lineas);
-      const cronoFirst = asc ? first : last;
-      const cronoLast = asc ? last : first;
-      if (!$('extSaldoInicial').dataset.edited) {
-        const sugIni = round2(cronoFirst.saldoDespues - cronoFirst.credito + cronoFirst.debito);
-        $('extSaldoInicial').value = fmtInputDecimal(sugIni);
-      }
-      if (!$('extSaldoFinal').dataset.edited) {
-        $('extSaldoFinal').value = fmtInputDecimal(cronoLast.saldoDespues);
-      }
-    }
   } else {
     $('extFechaDesde').value = '';
     $('extFechaHasta').value = '';
-    if (!$('extSaldoInicial').dataset.edited) $('extSaldoInicial').value = '';
-    if (!$('extSaldoFinal').dataset.edited) $('extSaldoFinal').value = '';
   }
 
   // Vista previa (primeras 5 filas)
@@ -950,42 +1191,220 @@ function reparseExtracto() {
     </tr>
   `).join('') || '<tr><td colspan="6" class="muted">Sin movimientos válidos con este mapeo.</td></tr>';
 
+  const noteEl = $('extPreviewNote');
+  if (lineas.length > 5) {
+    noteEl.textContent = `Mostrando primeras 5 de ${lineas.length} línea(s) válidas.`;
+    noteEl.classList.remove('hidden');
+  } else {
+    noteEl.classList.add('hidden');
+  }
+
   updateControl1Preview(sumCre, sumDeb);
 }
 
-function updateControl1Preview(sumCreIn = null, sumDebIn = null) {
-  const sumCre = sumCreIn !== null ? sumCreIn : round2(state.parsedLineas.reduce((a, l) => a + l.credito, 0));
-  const sumDeb = sumDebIn !== null ? sumDebIn : round2(state.parsedLineas.reduce((a, l) => a + l.debito, 0));
-  const sIni = round2(parseNumero($('extSaldoInicial').value));
-  const sFin = round2(parseNumero($('extSaldoFinal').value));
-  const esperado = round2(sIni + sumCre - sumDeb);
-  const diff = round2(sFin - esperado);
-  const ok = Math.abs(diff) <= 0.001;
-
+function resolverEstadoSaldosPreview() {
+  const sumCre = round2(state.parsedLineas.reduce((a, l) => a + l.credito, 0));
+  const sumDeb = round2(state.parsedLineas.reduce((a, l) => a + l.debito, 0));
+  const cuenta = $('extCuenta').value;
+  const periodo = $('extPeriodo').value;
   const fDesde = $('extFechaDesde').value;
   const fHasta = $('extFechaHasta').value;
-  const multiMes = fDesde && fHasta && fDesde.slice(0, 7) !== fHasta.slice(0, 7);
+
+  const extraido = resolverSaldosExtractoLocal(state.parsedLineas);
+  const refCont = resolverSaldoInicialSistemaLocal(cuenta, periodo, fDesde);
+  const savedLocalIni = (!extraido.tieneSaldo && refCont.valor === null)
+    ? restoreSavedSaldoInicialLocal(cuenta, periodo)
+    : null;
+
+  const iniRaw = $('extSaldoInicial').value.trim();
+  const finRaw = $('extSaldoFinal').value.trim();
+  const tieneIniManual = $('extSaldoInicial').dataset.edited === '1' && iniRaw !== '';
+  const tieneFinManual = $('extSaldoFinal').dataset.edited === '1' && finRaw !== '';
+
+  let sIni = null;
+  let origenIni = '';
+  let saldosCalculadosAuto = false;
+  let requiereSaldoInicial = false;
+  let usaSaldoLocalGuardado = false;
+
+  if (tieneIniManual) {
+    sIni = round2(parseNumero(iniRaw));
+    origenIni = 'Manual';
+  } else if (extraido.tieneSaldo) {
+    sIni = extraido.saldoInicial;
+    origenIni = 'Columna Saldo del extracto';
+    saldosCalculadosAuto = true;
+  } else if (refCont.valor !== null) {
+    sIni = refCont.valor;
+    origenIni = refCont.origen;
+    saldosCalculadosAuto = true;
+  } else if (savedLocalIni !== null) {
+    sIni = savedLocalIni;
+    origenIni = `Memoria local (${periodo})`;
+    usaSaldoLocalGuardado = true;
+  } else {
+    requiereSaldoInicial = true;
+  }
+
+  let sFin = null;
+  let origenSaldos = '';
+  if (tieneFinManual) {
+    sFin = round2(parseNumero(finRaw));
+    origenSaldos = (tieneIniManual && !saldosCalculadosAuto)
+      ? 'Manual'
+      : (requiereSaldoInicial ? 'Saldo final manual (falta inicial)' : `${origenIni} + Saldo final manual`);
+  } else if (extraido.tieneSaldo) {
+    sFin = extraido.saldoFinal;
+    origenSaldos = tieneIniManual
+      ? 'Saldo inicial manual + Columna Saldo del extracto'
+      : origenIni;
+    saldosCalculadosAuto = true;
+  } else if (!requiereSaldoInicial) {
+    sFin = round2(sIni + sumCre - sumDeb);
+    origenSaldos = `${origenIni} + cálculo neto (sin columna Saldo)`;
+    saldosCalculadosAuto = !usaSaldoLocalGuardado;
+  }
+
+  return {
+    sumCre,
+    sumDeb,
+    neto: round2(sumCre - sumDeb),
+    cuenta,
+    periodo,
+    fDesde,
+    fHasta,
+    extraido,
+    refCont,
+    tieneIniManual,
+    tieneFinManual,
+    usaSaldoLocalGuardado,
+    sIni,
+    sFin,
+    origenIni,
+    origenSaldos,
+    saldosCalculadosAuto,
+    requiereSaldoInicial
+  };
+}
+
+function updateControl1Preview(sumCreIn = null, sumDebIn = null) {
+  const ctx = resolverEstadoSaldosPreview();
+  const sumCre = sumCreIn !== null ? sumCreIn : ctx.sumCre;
+  const sumDeb = sumDebIn !== null ? sumDebIn : ctx.sumDeb;
+  const neto = round2(sumCre - sumDeb);
+  const totalLineas = state.parsedLineas.length;
+
+  // Actualizar placeholders con valores auto detectados (sin pisar lo que escriba el usuario)
+  $('extSaldoInicial').placeholder = ctx.extraido.tieneSaldo
+    ? `Auto: ${fmtInputDecimal(ctx.extraido.saldoInicial)}`
+    : (ctx.refCont.valor !== null
+      ? `Auto: ${fmtInputDecimal(ctx.refCont.valor)}`
+      : (ctx.usaSaldoLocalGuardado ? `Guardado: ${fmtInputDecimal(ctx.sIni)}` : 'Ingresa saldo inicial (Bs)'));
+  $('extSaldoFinal').placeholder = ctx.extraido.tieneSaldo
+    ? `Auto: ${fmtInputDecimal(ctx.extraido.saldoFinal)}`
+    : (ctx.sFin !== null && !ctx.tieneFinManual ? `Auto: ${fmtInputDecimal(ctx.sFin)}` : 'Auto (extracto / neto)');
+
+  // Badge en cabecera de mapeo
+  const badge = $('mapSummaryBadge');
+  if (totalLineas > 0) {
+    const modoTxt = $('mapAmountMode').value === 'two' ? '2 cols (D/C)' : '1 col signo';
+    badge.textContent = ctx.extraido.tieneSaldo
+      ? `${modoTxt} · Con Saldo (${totalLineas})`
+      : `${modoTxt} · Sin Saldo (${totalLineas})`;
+    badge.className = `pill ${ctx.extraido.tieneSaldo ? 'pill-ok' : 'pill-muted'}`;
+  } else {
+    badge.className = 'pill pill-muted hidden';
+  }
+
+  const avisos = [];
+  if (state.dualAmountCount > 0) {
+    avisos.push(`<div style="margin-top:4px; color: var(--err);">Error: ${state.dualAmountCount} fila(s) tienen débito y crédito a la vez. Revisa el mapeo de columnas.</div>`);
+  }
+  const multiMes = ctx.fDesde && ctx.fHasta && ctx.fDesde.slice(0, 7) !== ctx.fHasta.slice(0, 7);
+  if (multiMes) {
+    avisos.push(`<div style="margin-top:4px; color: var(--warn);">Aviso: el archivo abarca más de un mes (${esc(ctx.fDesde.slice(0, 7))} a ${esc(ctx.fHasta.slice(0, 7))}). El servidor solo acepta líneas del periodo seleccionado.</div>`);
+  }
+  const fueraPeriodo = /^\d{4}-\d{2}$/.test(ctx.periodo)
+    ? state.parsedLineas.filter((l) => l.fecha.slice(0, 7) !== ctx.periodo)
+    : [];
+  if (fueraPeriodo.length > 0) {
+    avisos.push(`<div style="margin-top:4px; color: var(--err);">Atención: ${fueraPeriodo.length} línea(s) no pertenecen al periodo ${esc(ctx.periodo)} (ej. ${esc(fueraPeriodo[0].fecha)}).</div>`);
+  }
+  if (ctx.extraido.tieneSaldo && ctx.extraido.direccion === 'desc') {
+    avisos.push(`<div style="margin-top:4px;" class="muted">Orden detectado en archivo: descendente (el servidor lo ordenará cronológicamente).</div>`);
+  }
+  if (ctx.extraido.tieneSaldo && ctx.extraido.saltoInterno && ctx.extraido.primerSalto) {
+    const ps = ctx.extraido.primerSalto;
+    avisos.push(`<div style="margin-top:4px; color: var(--warn);">Salto intermedio en fila ${ps.indice} (${esc(ps.fecha)}): esperado ${fmtMoney(ps.esperado, 'Bs')} vs extracto ${fmtMoney(ps.reportado, 'Bs')}.</div>`);
+  }
+  if (!ctx.requiereSaldoInicial && ctx.refCont.loteRef && Math.abs(round2(ctx.refCont.valor - ctx.sIni)) > 0.001) {
+    avisos.push(`<div style="margin-top:4px; color: var(--warn);">Aviso continuidad: ${esc(ctx.refCont.origen)} cerró en ${fmtMoney(ctx.refCont.valor, 'Bs')} vs inicial actual ${fmtMoney(ctx.sIni, 'Bs')}.</div>`);
+  }
+  if (ctx.usaSaldoLocalGuardado) {
+    avisos.push(`<div style="margin-top:4px;" class="muted">Saldo inicial recuperado del último cierre local de ${esc(ctx.periodo)} (sin columna Saldo ni cierre previo en servidor).</div>`);
+  }
+  const { labeledCom, sameDescPairs } = countSameRefDebitPairs(state.parsedLineas);
+  if (sameDescPairs > 0) {
+    avisos.push(`<div style="margin-top:4px; color: var(--warn);">Aviso: ${sameDescPairs} par(es) de Pago Móvil comparten fecha, referencia y descripción (monto + comisión sin etiqueta "Com").</div>`);
+  } else if (labeledCom > 0) {
+    avisos.push(`<div style="margin-top:4px;" class="muted">Detectados ${labeledCom} par(es) Pago Móvil + comisión etiquetada.</div>`);
+  }
+  if (state.lineasIgnoradasCero > 0) {
+    avisos.push(`<div style="margin-top:4px;" class="muted">${state.lineasIgnoradasCero} fila(s) con monto 0,00 serán ignoradas.</div>`);
+  }
+
+  let controlHtml = '';
+  if (ctx.requiereSaldoInicial) {
+    controlHtml = `
+      <div style="margin-top:4px;">
+        <span class="pill pill-warn">Saldo inicial requerido</span>
+        <span class="muted"> El extracto no trae columna Saldo utilizable ni hay un cierre previo aplicable. Ingresa <strong>Saldo inicial (Bs)</strong> arriba.</span>
+      </div>
+    `;
+  } else {
+    const esperado = round2(ctx.sIni + neto);
+    const diff = round2(ctx.sFin - esperado);
+    const ok = Math.abs(diff) <= 0.001;
+    controlHtml = `
+      <div style="margin-top:4px;">Origen saldos: <strong>${esc(ctx.origenSaldos)}</strong></div>
+      <div style="margin-top:4px;">Inicial: <strong>${fmtMoney(ctx.sIni, 'Bs')}</strong> · Esperado: <strong>${fmtMoney(esperado, 'Bs')}</strong> · Final: <strong>${fmtMoney(ctx.sFin, 'Bs')}</strong> ·
+        <span class="pill ${ok ? 'pill-ok' : 'pill-err'}">${ok ? 'Control 1 OK' : 'Desfase ' + fmtMoney(diff, 'Bs')}</span>
+      </div>
+    `;
+  }
 
   $('extCheckBox').innerHTML = `
-    <div><strong>${state.parsedLineas.length} línea(s)</strong> · Créditos: <strong>+${fmtMoney(sumCre, 'Bs')}</strong> · Débitos: <strong>-${fmtMoney(sumDeb, 'Bs')}</strong></div>
-    <div style="margin-top:4px;">Esperado: <strong>${fmtMoney(esperado, 'Bs')}</strong> · Banco: <strong>${fmtMoney(sFin, 'Bs')}</strong> ·
-      <span class="pill ${ok ? 'pill-ok' : 'pill-err'}">${ok ? 'Control 1 OK' : 'Desfase ' + fmtMoney(diff, 'Bs')}</span>
-    </div>
-    ${multiMes ? `<div style="margin-top:4px; color: var(--warn);">Aviso: el archivo abarca más de un mes (${esc(fDesde.slice(0, 7))} a ${esc(fHasta.slice(0, 7))}). Verifica el campo Periodo.</div>` : ''}
+    <div><strong>${totalLineas} línea(s)</strong> · Créditos: <strong>+${fmtMoney(sumCre, 'Bs')}</strong> · Débitos: <strong>-${fmtMoney(sumDeb, 'Bs')}</strong> · Neto: <strong>${neto >= 0 ? '+' : ''}${fmtMoney(neto, 'Bs')}</strong></div>
+    ${controlHtml}
+    ${avisos.join('')}
   `;
 }
 
 async function importarExtracto() {
   if (state.busy) return;
   if (state.parsedLineas.length === 0) return toast('No hay líneas válidas para importar', 'err');
+  if (state.dualAmountCount > 0) return toast('Corrige el mapeo: hay filas con débito y crédito a la vez', 'err');
 
   const cuenta = $('extCuenta').value;
   const periodo = $('extPeriodo').value;
   if (!/^\d{4}-\d{2}$/.test(periodo)) return toast('Indica un periodo válido (YYYY-MM)', 'err');
 
+  const fueraPeriodo = state.parsedLineas.filter((l) => l.fecha.slice(0, 7) !== periodo);
+  if (fueraPeriodo.length > 0) {
+    return toast(`Hay ${fueraPeriodo.length} línea(s) fuera del periodo ${periodo} (ej. ${fueraPeriodo[0].fecha})`, 'err');
+  }
+
+  const prev = resolverEstadoSaldosPreview();
+  if (prev.requiereSaldoInicial) {
+    $('extSaldoInicial').focus();
+    return toast('Ingresa Saldo inicial (Bs): no se pudo deducir automáticamente', 'warn');
+  }
+
+  const headerRow = state.rawRows[state.headerRowIdx] || [];
   if ($('mapSavePreset').checked) {
     saveJson(LS_MAP_PREFIX + cuenta, {
-      headerCount: (state.rawRows[state.headerRowIdx] || []).length,
+      headerCount: headerRow.length,
+      headerSig: headerRow.map(normalizarHeader).join('|'),
       fecha: $('mapFecha').value,
       ref: $('mapRef').value,
       desc: $('mapDesc').value,
@@ -997,25 +1416,47 @@ async function importarExtracto() {
     });
   }
 
+  const payload = {
+    cuenta,
+    periodo,
+    fechaDesde: $('extFechaDesde').value,
+    fechaHasta: $('extFechaHasta').value,
+    lineas: state.parsedLineas
+  };
+  const iniRaw = $('extSaldoInicial').value.trim();
+  const finRaw = $('extSaldoFinal').value.trim();
+  if (prev.tieneIniManual && iniRaw !== '') {
+    payload.saldoInicial = round2(parseNumero(iniRaw));
+  } else if (prev.usaSaldoLocalGuardado && prev.sIni !== null) {
+    payload.saldoInicial = prev.sIni;
+  }
+  if (prev.tieneFinManual && finRaw !== '') {
+    payload.saldoFinalBanco = round2(parseNumero(finRaw));
+  }
+
   state.busy = true;
   $('btnImportarExtracto').disabled = true;
   $('btnImportarExtracto').textContent = 'Importando y auditando…';
 
   try {
-    const res = await apiCall('importar_extracto', {
-      cuenta,
-      periodo,
-      fechaDesde: $('extFechaDesde').value,
-      fechaHasta: $('extFechaHasta').value,
-      saldoInicial: round2(parseNumero($('extSaldoInicial').value)),
-      saldoFinalBanco: round2(parseNumero($('extSaldoFinal').value)),
-      lineas: state.parsedLineas
-    });
+    const res = await apiCall('importar_extracto', payload);
 
     renderExtractoResult(res);
     if (res.bloqueado) {
-      toast('Importación bloqueada por Control 1', 'err');
+      if (res.requiereSaldoInicial) {
+        $('extSaldoInicial').focus();
+        toast('Ingresa Saldo inicial (Bs) manualmente y reintenta', 'warn');
+      } else {
+        toast('Importación bloqueada por Control 1', 'err');
+      }
       return;
+    }
+
+    if (res.saldoInicial !== undefined && res.saldoInicial !== null) {
+      saveJson(getSaldoInicialKey(cuenta, periodo), {
+        saldoInicial: round2(res.saldoInicial),
+        updatedAt: todayISO()
+      });
     }
 
     state.excepciones = {
@@ -1048,27 +1489,55 @@ function renderExtractoResult(res) {
   const card = $('extResultCard');
   card.classList.remove('hidden');
   if (res.bloqueado) {
+    const origenLine = res.origenSaldos
+      ? `<div class="small muted">Origen saldos: ${esc(res.origenSaldos)}</div>`
+      : '';
+    const detailLine = res.requiereSaldoInicial
+      ? `<div class="alert alert-warn">${esc(res.error)}</div>`
+      : `<div class="alert alert-err">${esc(res.error)} (Desfase: ${fmtMoney(res.diferenciaInternaBs || 0, 'Bs')})</div>`;
+    const kpiLine = (!res.requiereSaldoInicial && res.saldoFinalBanco !== undefined)
+      ? `<div class="kpi-grid">
+          <div class="kpi-box"><div class="kpi-label">Inicial / Final banco</div><div class="small"><strong>${fmtMoney(res.saldoInicial || 0, 'Bs')}</strong> / ${fmtMoney(res.saldoFinalBanco || 0, 'Bs')}</div></div>
+          <div class="kpi-box"><div class="kpi-label">Créditos / Débitos</div><div class="small">+${fmtMoney(res.creditosBanco || 0, 'Bs')} / -${fmtMoney(res.debitosBanco || 0, 'Bs')}</div></div>
+        </div>`
+      : '';
     card.innerHTML = `
       <div class="row-between">
-        <h2 class="section-title">Lote ${esc(res.idLote)}</h2>
+        <h2 class="section-title">Lote ${esc(res.idLote || '')}</h2>
         <span class="pill pill-err">Bloqueado</span>
       </div>
-      <div class="alert alert-err">${esc(res.error)} (Desfase: ${fmtMoney(res.diferenciaInternaBs, 'Bs')})</div>
+      ${detailLine}
+      ${origenLine}
+      ${kpiLine}
       ${(res.alertas || []).map((a) => `<div class="small muted">• ${esc(a)}</div>`).join('')}
     `;
     return;
   }
 
+  const origenTxt = res.origenSaldos ? `Origen saldos: ${esc(res.origenSaldos)}` : '';
+  const autoBadge = res.saldosCalculadosAuto
+    ? '<span class="pill pill-muted">Saldos auto</span>'
+    : '<span class="pill pill-muted">Saldos manuales</span>';
+  const ceroInfo = res.lineasIgnoradasCero > 0
+    ? ` · ${res.lineasIgnoradasCero} fila(s) en 0 ignoradas`
+    : '';
+
   card.innerHTML = `
     <div class="row-between">
       <h2 class="section-title">Resultado ${esc(res.idLote)}</h2>
-      <span class="pill ${pillClassForEstado(res.estadoAuditoria)}">${esc(res.estadoAuditoria)}</span>
+      <div class="row-wrap">
+        ${autoBadge}
+        <span class="pill ${pillClassForEstado(res.estadoAuditoria)}">${esc(res.estadoAuditoria)}</span>
+      </div>
     </div>
+    ${origenTxt ? `<div class="small muted">${origenTxt}${ceroInfo}</div>` : (ceroInfo ? `<div class="small muted">${ceroInfo.slice(3)}</div>` : '')}
     <div class="kpi-grid">
       <div class="kpi-box"><div class="kpi-label">Saldo Banco / Movimientos</div><div class="small"><strong>${fmtMoney(res.saldoFinalBanco, 'Bs')}</strong> / ${fmtMoney(res.saldoFinalMovimientos, 'Bs')}</div></div>
       <div class="kpi-box"><div class="kpi-label">Diferencia Bs</div><div class="kpi-value ${Math.abs(res.diferenciaBs) > 0.001 ? 'err' : 'ok'}">${fmtMoney(res.diferenciaBs, 'Bs')}</div></div>
+      <div class="kpi-box"><div class="kpi-label">Inicial / Créd. / Déb.</div><div class="small">${fmtMoney(res.saldoInicial || 0, 'Bs')} · +${fmtMoney(res.creditosBanco || 0, 'Bs')} / -${fmtMoney(res.debitosBanco || 0, 'Bs')}</div></div>
       <div class="kpi-box"><div class="kpi-label">Nuevas / Ausentes / Alteradas</div><div class="small"><strong>${res.lineasNuevas}</strong> / ${res.lineasAusentes} / ${res.filasAlteradas}</div></div>
       <div class="kpi-box"><div class="kpi-label">Auto Nivel 1 / Comisiones</div><div class="small"><strong>${res.conciliadosNivel1}</strong> / ${res.comisionesAuto}</div></div>
+      <div class="kpi-box"><div class="kpi-label">Excepciones pendientes</div><div class="small">N2: <strong>${(res.candidatosNivel2 || []).length}</strong> · Sin prec.: <strong>${(res.sinPrecarga || []).length}</strong></div></div>
     </div>
     ${(res.alertas || []).length ? `<div class="alert alert-warn">${res.alertas.map((a) => `• ${esc(a)}`).join('<br>')}</div>` : '<div class="alert alert-ok">Todos los controles de auditoría pasaron sin alertas.</div>'}
   `;
@@ -1341,7 +1810,11 @@ function bindEvents() {
   $('resumenCuentaFilter').addEventListener('change', renderResumen);
 
   // Precarga & Imagen
-  $('inputImagen').addEventListener('change', (e) => handleImageSelected(e.target.files[0]));
+  $('inputImagen').addEventListener('change', (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    handleImageSelected(file);
+  });
   $('btnClearImg').addEventListener('click', clearImage);
   $('btnAnalizarImg').addEventListener('click', analizarImagenConIA);
   $('prcTipo').addEventListener('change', () => {
@@ -1359,17 +1832,33 @@ function bindEvents() {
 
   // Extracto CSV/Excel
   $('inputExtracto').addEventListener('change', (e) => {
-    delete $('extSaldoInicial').dataset.edited;
-    delete $('extSaldoFinal').dataset.edited;
-    handleExtractoFile(e.target.files[0]);
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    limpiarSaldosManuales(false);
+    handleExtractoFile(file);
   });
   $('extCuenta').addEventListener('change', () => {
-    if (state.rawRows.length) { applyColumnOptionsAndAutoMap(); reparseExtracto(); }
+    limpiarSaldosManuales(false);
+    if (state.rawRows.length) {
+      applyColumnOptionsAndAutoMap();
+      reparseExtracto();
+    }
+  });
+  $('extPeriodo').addEventListener('change', () => {
+    if (state.rawRows.length) updateControl1Preview();
+  });
+  $('extFechaDesde').addEventListener('change', () => {
+    if (state.rawRows.length) updateControl1Preview();
+  });
+  $('extFechaHasta').addEventListener('change', () => {
+    if (state.rawRows.length) updateControl1Preview();
   });
   $('btnToggleMapper').addEventListener('click', () => {
     const hidden = $('mapperBody').classList.toggle('hidden');
     $('btnToggleMapper').textContent = hidden ? 'Mostrar' : 'Ocultar';
   });
+  $('btnAutoSaldos').addEventListener('click', () => limpiarSaldosManuales(true));
   $('mapHeaderRow').addEventListener('change', () => {
     state.headerRowIdx = Number($('mapHeaderRow').value);
     applyColumnOptionsAndAutoMap();
@@ -1379,8 +1868,16 @@ function bindEvents() {
   ['mapFecha', 'mapRef', 'mapDesc', 'mapDebito', 'mapCredito', 'mapMontoUnico', 'mapSaldo'].forEach((id) => {
     $(id).addEventListener('change', reparseExtracto);
   });
-  $('extSaldoInicial').addEventListener('input', () => { $('extSaldoInicial').dataset.edited = '1'; updateControl1Preview(); });
-  $('extSaldoFinal').addEventListener('input', () => { $('extSaldoFinal').dataset.edited = '1'; updateControl1Preview(); });
+  $('extSaldoInicial').addEventListener('input', () => {
+    if ($('extSaldoInicial').value.trim() === '') delete $('extSaldoInicial').dataset.edited;
+    else $('extSaldoInicial').dataset.edited = '1';
+    if (state.rawRows.length) updateControl1Preview();
+  });
+  $('extSaldoFinal').addEventListener('input', () => {
+    if ($('extSaldoFinal').value.trim() === '') delete $('extSaldoFinal').dataset.edited;
+    else $('extSaldoFinal').dataset.edited = '1';
+    if (state.rawRows.length) updateControl1Preview();
+  });
   $('btnImportarExtracto').addEventListener('click', importarExtracto);
 
   // Excepciones
@@ -1412,7 +1909,9 @@ function bindEvents() {
 
 function registerSW() {
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    navigator.serviceWorker.register('./sw.js')
+      .then((reg) => { if (reg && typeof reg.update === 'function') reg.update().catch(() => {}); })
+      .catch(() => {});
   }
 }
 

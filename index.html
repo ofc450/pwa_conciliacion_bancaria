@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="theme-color" content="#1F2937">
   <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
   <title>Conciliación Bancaria</title>
   <link rel="manifest" href="./manifest.json">
   <link rel="icon" type="image/png" href="./icon-192.png">
@@ -274,7 +275,7 @@
     <section id="tab-cierre" class="tab-panel">
       <div class="card stack-sm">
         <h2 class="section-title">1. Importar estado de cuenta mensual</h2>
-        <p class="hint">Sube el acumulado del mes (día 1 hasta hoy) en <strong>CSV</strong> (nativo y sin conexión) o <strong>Excel</strong> (<code>.xlsx/.xls</code>). El cruce por multiconjunto evita duplicados automáticamente.</p>
+        <p class="hint">Sube el acumulado del mes (día 1 hasta hoy) en <strong>CSV</strong> (nativo y sin conexión, incluye soporte <code>SEP=,</code>) o <strong>Excel</strong> (<code>.xlsx/.xls</code>). El cruce por multiconjunto evita duplicados automáticamente.</p>
 
         <div class="grid-2">
           <div>
@@ -356,7 +357,11 @@
 
         <hr class="sep">
 
-        <h3 class="section-subtitle">3. Saldos de control (Control 1)</h3>
+        <div class="row-between">
+          <h3 class="section-subtitle">3. Saldos de control (Control 1)</h3>
+          <button id="btnAutoSaldos" type="button" class="btn btn-ghost btn-sm">Usar cálculo automático</button>
+        </div>
+        <p class="hint">Deja los campos en blanco para que el servidor calcule los saldos automáticamente desde la columna <strong>Saldo</strong>, el cierre previo o <code>Saldo_Inicial</code> / <code>Fecha_Saldo_Inicial</code> de <code>Cuentas</code>. Solo escribe un valor si deseas forzarlo manualmente.</p>
         <div class="grid-2">
           <div>
             <label for="extFechaDesde" class="field-label">Fecha desde</label>
@@ -369,12 +374,12 @@
         </div>
         <div class="grid-2">
           <div>
-            <label for="extSaldoInicial" class="field-label">Saldo inicial (Bs) *</label>
-            <input id="extSaldoInicial" class="input" type="text" inputmode="decimal" placeholder="0,00">
+            <label for="extSaldoInicial" class="field-label">Saldo inicial (Bs) — opcional</label>
+            <input id="extSaldoInicial" class="input" type="text" inputmode="decimal" placeholder="Auto (extracto / cierre previo)">
           </div>
           <div>
-            <label for="extSaldoFinal" class="field-label">Saldo final banco (Bs) *</label>
-            <input id="extSaldoFinal" class="input" type="text" inputmode="decimal" placeholder="0,00">
+            <label for="extSaldoFinal" class="field-label">Saldo final banco (Bs) — opcional</label>
+            <input id="extSaldoFinal" class="input" type="text" inputmode="decimal" placeholder="Auto (extracto / neto)">
           </div>
         </div>
 
@@ -388,6 +393,7 @@
             <tbody></tbody>
           </table>
         </div>
+        <div id="extPreviewNote" class="small muted hidden"></div>
 
         <button id="btnImportarExtracto" class="btn btn-primary" type="button">Importar extracto y auditar</button>
       </div>
