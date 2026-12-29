@@ -15,7 +15,11 @@ const STATIC_ASSETS = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_STATIC)
-      .then((cache) => cache.addAll(STATIC_ASSETS))
+      .then((cache) =>
+        Promise.allSettled(
+          STATIC_ASSETS.map((asset) => cache.add(new Request(asset, { cache: 'reload' })))
+        )
+      )
       .then(() => self.skipWaiting())
   );
 });
@@ -34,6 +38,7 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
+  if (req.cache === 'only-if-cached' && req.mode !== 'same-origin') return;
   const url = new URL(req.url);
 
   // Web Share Target: recibe captura compartida desde Android y la guarda en Cache
@@ -41,8 +46,9 @@ self.addEventListener('fetch', (event) => {
     event.respondWith((async () => {
       try {
         const formData = await req.formData();
-        const file = formData.get('comprobante');
-        if (file) {
+        const files = formData.getAll('comprobante');
+        const file = files.find((f) => f && typeof f.size === 'number' && f.size > 0) || formData.get('comprobante');
+        if (file && typeof file.arrayBuffer === 'function') {
           const cache = await caches.open(CACHE_SHARED);
           await cache.put(
             SHARED_KEY,
@@ -61,8 +67,13 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Nunca cachear llamadas a Apps Script ni peticiones no-GET
-  if (req.method !== 'GET' || url.hostname.includes('script.google.com') || url.hostname.includes('googleusercontent.com')) {
+  // Nunca cachear llamadas a Apps Script, protocolos no HTTP(S) ni peticiones no-GET
+  if (
+    req.method !== 'GET' ||
+    (url.protocol !== 'https:' && url.protocol !== 'http:') ||
+    url.hostname.includes('script.google.com') ||
+    url.hostname.includes('googleusercontent.com')
+  ) {
     return;
   }
 
@@ -71,13 +82,19 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          if (res && res.status === 200) {
+          if (res && res.status === 200 && res.type === 'basic') {
             const copy = res.clone();
             caches.open(CACHE_STATIC).then((c) => c.put(req, copy));
           }
           return res;
         })
-        .catch(() => caches.match(req).then((r) => r || caches.match('./index.html')))
+        .catch(() =>
+          caches.match(req).then((r) => {
+            if (r) return r;
+            if (req.mode === 'navigate') return caches.match('./index.html');
+            return Response.error();
+          })
+        )
     );
   }
 });

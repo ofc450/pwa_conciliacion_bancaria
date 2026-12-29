@@ -5,11 +5,11 @@ const LS_CFG = 'cb_api_config_v1';
 const LS_MAP_PREFIX = 'cb_colmap_v1_';
 const LS_EXC = 'cb_excepciones_v1';
 const LS_LOG = 'cb_local_log_v1';
-const LS_SINI_PREFIX = 'cb_sini_v1_';
 const SHARED_CACHE = 'conciliacion-shared-v1';
-const SHARED_KEY_URL = new URL('./__shared_receipt__', location.href).href;
+const SHARED_KEY_URL = new URL('./__shared_receipt__', location.origin + location.pathname).href;
 
 const SHEETJS_CDN = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
+const API_TIMEOUT_MS = 90000;
 
 const state = {
   cfg: loadJson(LS_CFG, { url: '', token: '' }),
@@ -19,9 +19,6 @@ const state = {
   rawRows: [], // matriz de filas del CSV/Excel
   headerRowIdx: 0,
   parsedLineas: [],
-  extHasSaldoCol: false,
-  extFilename: '',
-  extSepDirective: null,
   excepciones: loadJson(LS_EXC, null),
   localLog: loadJson(LS_LOG, []),
   busy: false
@@ -52,6 +49,13 @@ function esc(str) {
     .replace(/'/g, '&#39;');
 }
 
+function cssEscape(val) {
+  const s = String(val);
+  return (window.CSS && typeof CSS.escape === 'function')
+    ? CSS.escape(s)
+    : s.replace(/["\\]/g, '\\$&');
+}
+
 function round2(n) {
   const x = Number(n) || 0;
   return Math.round((x + (x >= 0 ? 1e-9 : -1e-9)) * 100) / 100;
@@ -61,6 +65,10 @@ function fmtMoney(n, moneda = 'Bs') {
   const v = round2(n);
   const s = v.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   return moneda ? `${s} ${moneda}` : s;
+}
+
+function fmtInputDecimal(n) {
+  return round2(n).toFixed(2).replace('.', ',');
 }
 
 function todayISO() {
@@ -75,16 +83,16 @@ function pad2(v) {
 function parseNumero(val) {
   if (val === null || val === undefined || val === '') return 0;
   if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
-  let s = String(val).replace(/\u00A0/g, ' ').trim();
+  let s = String(val).trim();
   if (!s) return 0;
   let neg = false;
-  if (/^\(.*\)$/.test(s)) { neg = true; s = s.slice(1, -1).trim(); }
-  // Elimina prefijos/sufijos de moneda (ej. "Bs. -32.500,00" sin dejar el punto de "Bs.")
-  s = s.replace(/^([+\-])?\s*(?:bs\.?|ves|usd|eur|[\$€])\s*/i, (_, sign) => sign || '');
-  s = s.replace(/\s*(?:bs\.?|ves|usd|eur|[\$€])\s*$/i, '');
+  if (/^\(.*\)$/.test(s)) { neg = true; s = s.slice(1, -1); }
+  s = s.replace(/\b(?:bs(?:\.[sd])?|ves|usd)\b\.?|\$/gi, '');
   s = s.replace(/[^0-9.,\-]/g, '');
   if (!s) return 0;
   if (s.includes('-')) { neg = true; s = s.replace(/-/g, ''); }
+  s = s.replace(/^[.,]+|[.,]+$/g, '');
+  if (!s) return 0;
   const lc = s.lastIndexOf(',');
   const ld = s.lastIndexOf('.');
   if (lc !== -1 && ld !== -1) {
@@ -100,8 +108,21 @@ function parseNumero(val) {
   return neg ? -num : num;
 }
 
+function isValidYMD(y, m, d) {
+  const yi = Number(y);
+  const mi = Number(m);
+  const di = Number(d);
+  if (!Number.isInteger(yi) || !Number.isInteger(mi) || !Number.isInteger(di)) return false;
+  if (yi < 1970 || yi > 2100 || mi < 1 || mi > 12 || di < 1 || di > 31) return false;
+  const dt = new Date(Date.UTC(yi, mi - 1, di));
+  return dt.getUTCFullYear() === yi && dt.getUTCMonth() === mi - 1 && dt.getUTCDate() === di;
+}
+
 function normalizarFechaISO(val) {
   if (val === null || val === undefined || val === '') return '';
+  if (val instanceof Date && Number.isFinite(val.getTime())) {
+    return `${val.getUTCFullYear()}-${pad2(val.getUTCMonth() + 1)}-${pad2(val.getUTCDate())}`;
+  }
   if (typeof val === 'number' && val > 20000 && val < 80000) {
     // Número de serie de Excel (base 1899-12-30 en UTC para evitar desfases)
     const utcMs = Date.UTC(1899, 11, 30) + Math.round(val) * 86400000;
@@ -111,14 +132,15 @@ function normalizarFechaISO(val) {
   const s = String(val).trim();
   let m;
   if ((m = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/))) {
-    return `${m[1]}-${pad2(m[2])}-${pad2(m[3])}`;
+    return isValidYMD(m[1], m[2], m[3]) ? `${m[1]}-${pad2(m[2])}-${pad2(m[3])}` : '';
   }
   if ((m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/))) {
-    return `${m[3]}-${pad2(m[2])}-${pad2(m[1])}`;
+    return isValidYMD(m[3], m[2], m[1]) ? `${m[3]}-${pad2(m[2])}-${pad2(m[1])}` : '';
   }
   if ((m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2})$/))) {
     const yy = Number(m[3]);
-    return `${yy >= 70 ? 1900 + yy : 2000 + yy}-${pad2(m[2])}-${pad2(m[1])}`;
+    const yyyy = yy >= 70 ? 1900 + yy : 2000 + yy;
+    return isValidYMD(yyyy, m[2], m[1]) ? `${yyyy}-${pad2(m[2])}-${pad2(m[1])}` : '';
   }
   return '';
 }
@@ -160,16 +182,32 @@ async function apiCall(action, payload = {}) {
     openSettings();
     throw new Error('Configura tu URL /exec y APP_API_TOKEN primero.');
   }
-  const resp = await fetch(state.cfg.url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    redirect: 'follow',
-    body: JSON.stringify({
-      token: state.cfg.token,
-      action,
-      ...payload
-    })
-  });
+  const url = String(state.cfg.url || '').trim();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT_MS);
+
+  let resp;
+  try {
+    resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      redirect: 'follow',
+      signal: ctrl.signal,
+      body: JSON.stringify({
+        token: state.cfg.token,
+        action,
+        ...payload
+      })
+    });
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error('Tiempo de espera agotado al conectar con Apps Script. Verifica tu conexión e intenta de nuevo.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+
   const txt = await resp.text();
   let json;
   try {
@@ -222,9 +260,11 @@ async function refreshResumen(silent = false) {
   setStatus('Sincronizando…');
   try {
     const res = await apiCall('resumen');
+    if (!res.data) throw new Error('El servidor no devolvió datos de resumen.');
     state.resumen = res.data;
     populateSelects();
     renderResumen();
+    renderExcepciones();
     setStatus(`Conectado · ${res.data.fechaServidor}`);
     if (!silent) toast('Datos actualizados', 'ok');
   } catch (err) {
@@ -239,7 +279,12 @@ function populateSelects() {
     `<option value="${esc(c.idCuenta)}">${esc(c.idCuenta)} · ${esc(c.alias || c.banco)}</option>`
   ).join('');
 
+  const prevFiltro = $('resumenCuentaFilter').value;
   $('resumenCuentaFilter').innerHTML = `<option value="">Todas las cuentas</option>${optsCuenta}`;
+  if (prevFiltro && cuentas.some((c) => c.idCuenta === prevFiltro)) {
+    $('resumenCuentaFilter').value = prevFiltro;
+  }
+
   ['prcCuenta', 'manCuenta', 'extCuenta', 'audCuenta'].forEach((id) => {
     const prev = $(id).value;
     $(id).innerHTML = optsCuenta || '<option value="">Sin cuentas</option>';
@@ -274,7 +319,7 @@ function pillClassForEstado(est) {
 
 function renderResumen() {
   const cont = $('resumenCards');
-  if (!state.resumen || !state.resumen.cuentas.length) {
+  if (!state.resumen || !Array.isArray(state.resumen.cuentas) || !state.resumen.cuentas.length) {
     cont.innerHTML = '<div class="card muted-center">No hay cuentas configuradas en la pestaña <code>Cuentas</code>.</div>';
     return;
   }
@@ -283,6 +328,7 @@ function renderResumen() {
   const list = filtro ? state.resumen.cuentas.filter((c) => c.idCuenta === filtro) : state.resumen.cuentas;
 
   cont.innerHTML = list.map((c) => {
+    const mon = c.moneda === 'VES' ? 'Bs' : (c.moneda || 'Bs');
     const usd = tasa > 0 ? fmtMoney(c.saldoBancarioConfirmado / tasa, 'USD') : '—';
     const lote = c.ultimoLote;
     const loteBadge = lote
@@ -300,17 +346,17 @@ function renderResumen() {
         </div>
         <div style="margin-top:10px;">
           <div class="kpi-label">Saldo bancario confirmado (solo Movimientos)</div>
-          <div class="balance-main">${fmtMoney(c.saldoBancarioConfirmado, c.moneda === 'VES' ? 'Bs' : c.moneda)}</div>
+          <div class="balance-main">${fmtMoney(c.saldoBancarioConfirmado, mon)}</div>
           <div class="small muted">Ref. USD: ${usd}</div>
         </div>
         <div class="kpi-grid">
           <div class="kpi-box">
             <div class="kpi-label">En tránsito · Ingresos</div>
-            <div class="kpi-value ok">+${fmtMoney(c.enTransitoIngresos, 'Bs')}</div>
+            <div class="kpi-value ok">+${fmtMoney(Math.abs(c.enTransitoIngresos || 0), mon)}</div>
           </div>
           <div class="kpi-box">
             <div class="kpi-label">En tránsito · Salidas</div>
-            <div class="kpi-value err">-${fmtMoney(c.enTransitoSalidas, 'Bs')}</div>
+            <div class="kpi-value err">-${fmtMoney(Math.abs(c.enTransitoSalidas || 0), mon)}</div>
           </div>
           <div class="kpi-box">
             <div class="kpi-label">Precargas pend. / vencidas</div>
@@ -321,7 +367,7 @@ function renderResumen() {
             <div class="kpi-value ${c.sinPrecargaCount > 0 ? 'warn' : ''}">${c.sinPrecargaCount}</div>
           </div>
         </div>
-        ${lote ? `<div class="small muted" style="margin-top:8px;">Último cierre (${esc(lote.periodo)}): dif. ${fmtMoney(lote.diferenciaBs, 'Bs')} · ${lote.alertasCount} alerta(s)</div>` : ''}
+        ${lote ? `<div class="small muted" style="margin-top:8px;">Último cierre (${esc(lote.periodo)}): dif. ${fmtMoney(lote.diferenciaBs, mon)} · ${Number(lote.alertasCount) || 0} alerta(s)</div>` : ''}
       </div>
     `;
   }).join('');
@@ -405,6 +451,7 @@ async function handleImageSelected(file) {
     $('imgPreviewWrap').classList.remove('hidden');
     $('btnClearImg').classList.remove('hidden');
     $('btnAnalizarImg').disabled = false;
+    $('btnGuardarPrecarga').disabled = false;
     $('hashBadge').classList.toggle('hidden', !hash);
     toast('Imagen lista para analizar o precargar', 'ok');
   } catch (err) {
@@ -431,6 +478,7 @@ function showOcrAlert(msg, kind = 'warn') {
   el.textContent = msg;
   el.className = `alert alert-${kind}`;
 }
+
 function clearOcrAlert() {
   $('ocrAlert').className = 'alert hidden';
 }
@@ -448,23 +496,26 @@ async function analizarImagenConIA() {
       hashImagen: state.img.hash,
       mimeType: state.img.mimeType
     });
-    const d = res.data;
+    const d = res.data || {};
     if (d.bloqueadoDuplicado) {
-      const ex = d.precargaExistente;
-      showOcrAlert(`DUPLICADO BLOQUEADO: ${d.mensaje} Monto: ${fmtMoney(ex.montoBs, 'Bs')}.`, 'err');
+      const ex = d.precargaExistente || {};
+      showOcrAlert(`DUPLICADO BLOQUEADO: ${d.mensaje || 'Imagen ya registrada.'} Monto: ${fmtMoney(ex.montoBs || 0, 'Bs')}.`, 'err');
       $('btnGuardarPrecarga').disabled = true;
       toast('Captura duplicada detectada antes de usar IA', 'err');
       return;
     }
     $('btnGuardarPrecarga').disabled = false;
     const o = d.datos || {};
-    if (o.monto !== null && o.monto !== undefined) $('prcMonto').value = String(o.monto).replace('.', ',');
+    if (o.monto !== null && o.monto !== undefined && o.monto !== '') {
+      const parsedMonto = parseNumero(o.monto);
+      if (parsedMonto > 0) $('prcMonto').value = fmtInputDecimal(parsedMonto);
+    }
     if (o.fecha && normalizarFechaISO(o.fecha)) $('prcFecha').value = normalizarFechaISO(o.fecha);
-    if (o.referencia) $('prcRef').value = String(o.referencia);
-    if (o.concepto) $('prcConcepto').value = String(o.concepto);
+    if (o.referencia) $('prcRef').value = String(o.referencia).trim();
+    if (o.concepto) $('prcConcepto').value = String(o.concepto).trim();
     if (o.es_pago_movil === true) $('prcMedio').value = 'Pago Móvil';
     if (typeof o.es_mismo_banco === 'boolean') $('prcMismoBanco').checked = o.es_mismo_banco;
-    state.ocrComisionRecibo = (o.comision_en_recibo !== null && o.comision_en_recibo !== undefined)
+    state.ocrComisionRecibo = (o.comision_en_recibo !== null && o.comision_en_recibo !== undefined && o.comision_en_recibo !== '')
       ? round2(parseNumero(o.comision_en_recibo))
       : null;
 
@@ -512,6 +563,7 @@ async function submitPrecarga(e, forceDup = false) {
   $('btnGuardarPrecarga').disabled = true;
   $('btnGuardarPrecarga').textContent = 'Guardando…';
 
+  let reintentarForzado = false;
   try {
     const payload = {
       cuenta: $('prcCuenta').value,
@@ -534,16 +586,12 @@ async function submitPrecarga(e, forceDup = false) {
     }
 
     const res = await apiCall('registrar_precarga', payload);
-    const d = res.data;
+    const d = res.data || {};
     if (!d.guardado && d.requiereConfirmacion) {
       const simTxt = (d.precargaSimilar && typeof d.precargaSimilar === 'object')
         ? `${d.precargaSimilar.idPrecarga || ''} (${fmtMoney(d.precargaSimilar.montoBs || 0, 'Bs')} · ${d.precargaSimilar.fecha || ''})`.trim()
         : String(d.precargaSimilar || '');
-      const ok = confirm(`Posible precarga duplicada similar a ${simTxt}. ¿Guardar de todas formas?`);
-      state.busy = false;
-      $('btnGuardarPrecarga').disabled = false;
-      $('btnGuardarPrecarga').textContent = 'Guardar precarga (no afecta saldo)';
-      if (ok) return submitPrecarga(null, true);
+      reintentarForzado = confirm(`Posible precarga duplicada similar a ${simTxt}. ¿Guardar de todas formas?`);
       return;
     }
 
@@ -565,6 +613,10 @@ async function submitPrecarga(e, forceDup = false) {
     state.busy = false;
     $('btnGuardarPrecarga').disabled = false;
     $('btnGuardarPrecarga').textContent = 'Guardar precarga (no afecta saldo)';
+  }
+
+  if (reintentarForzado) {
+    await submitPrecarga(null, true);
   }
 }
 
@@ -598,7 +650,7 @@ async function submitManual(e) {
       conciliado: $('manConciliado').checked
     };
     const res = await apiCall('registrar_movimiento_manual', payload);
-    const d = res.data;
+    const d = res.data || {};
     pushLocalLog({
       kind: payload.tipo,
       title: `Movimiento ${d.idMov}${d.idMovComision ? ' + ' + d.idMovComision : ''}`,
@@ -619,23 +671,14 @@ async function submitManual(e) {
 }
 
 /* ==================== PARSER CSV / EXCEL (CON MAPEO) ==================== */
-function extractSepDirective(text) {
-  // Soporta directiva Excel al inicio del archivo: SEP=, | SEP=; | SEP=| | SEP=\t
-  const m = text.match(/^\s*sep=([^\r\n])\s*(?:\r?\n|$)/i);
-  if (!m) return { sep: null, body: text };
-  return { sep: m[1], body: text.slice(m[0].length) };
-}
-
 function detectDelimiter(text) {
   const sample = text.split(/\r?\n/).filter((l) => l.trim()).slice(0, 8).join('\n');
   const counts = {
     ';': (sample.match(/;/g) || []).length,
     ',': (sample.match(/,/g) || []).length,
-    '\t': (sample.match(/\t/g) || []).length,
-    '|': (sample.match(/\|/g) || []).length
+    '\t': (sample.match(/\t/g) || []).length
   };
-  const best = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
-  return (best && best[1] > 0) ? best[0] : ';';
+  return Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0] || ';';
 }
 
 function parseCSV(text, delim) {
@@ -673,53 +716,13 @@ function loadSheetJS() {
   });
 }
 
-function getSaldoInicialKey(cuenta, periodo) {
-  return `${LS_SINI_PREFIX}${cuenta}_${periodo}`;
-}
-
-function tryAutoSelectCuentaFromFilename(filename) {
-  const m = String(filename || '').match(/(?:x{2,}|\*{2,}|_)(\d{4})\b/i);
-  if (!m) return false;
-  const last4 = m[1];
-  const sel = $('extCuenta');
-  for (const opt of sel.options) {
-    if (opt.textContent.includes(last4) || opt.value.includes(last4)) {
-      if (sel.value !== opt.value) {
-        sel.value = opt.value;
-        if (!$('extSaldoInicial').dataset.edited) {
-          $('extSaldoInicial').value = '';
-          delete $('extSaldoInicial').dataset.restored;
-        }
-      }
-      return true;
-    }
-  }
-  return false;
-}
-
-function restoreSavedSaldoInicial(cuenta, periodo) {
-  if (!cuenta || !/^\d{4}-\d{2}$/.test(periodo || '')) return false;
-  const saved = loadJson(getSaldoInicialKey(cuenta, periodo), null);
-  if (saved && saved.saldoInicial !== undefined && saved.saldoInicial !== null && saved.saldoInicial !== '') {
-    if (!$('extSaldoInicial').dataset.edited) {
-      $('extSaldoInicial').value = String(saved.saldoInicial).replace('.', ',');
-      $('extSaldoInicial').dataset.restored = '1';
-      return true;
-    }
-  }
-  return false;
-}
-
 async function handleExtractoFile(file) {
   if (!file) return;
-  state.extFilename = file.name;
-  state.extSepDirective = null;
   $('extFileInfo').textContent = `Leyendo ${file.name}…`;
   try {
     const ext = file.name.split('.').pop().toLowerCase();
     const buf = await file.arrayBuffer();
     let rows = [];
-    let delimInfo = '';
     if (ext === 'xlsx' || ext === 'xls') {
       const XLSX = await loadSheetJS();
       const wb = XLSX.read(buf, { type: 'array', cellDates: false });
@@ -734,33 +737,18 @@ async function handleExtractoFile(file) {
         text = new TextDecoder('windows-1252').decode(buf);
       }
       text = text.replace(/^\uFEFF/, '');
-      const sepInfo = extractSepDirective(text);
-      state.extSepDirective = sepInfo.sep;
-      const delim = sepInfo.sep || detectDelimiter(sepInfo.body);
-      delimInfo = ` · sep "${delim === '\t' ? 'TAB' : delim}"${sepInfo.sep ? ' (SEP=)' : ''}`;
-      rows = parseCSV(sepInfo.body, delim);
+      const delim = detectDelimiter(text);
+      rows = parseCSV(text, delim);
     }
 
     if (rows.length < 2) throw new Error('El archivo no tiene suficientes filas.');
-    tryAutoSelectCuentaFromFilename(file.name);
     state.rawRows = rows;
     state.headerRowIdx = detectHeaderRowIndex(rows);
 
-    $('extFileInfo').textContent = `${file.name} · ${rows.length} fila(s)${delimInfo}`;
+    $('extFileInfo').textContent = `${file.name} · ${rows.length} fila(s) leídas`;
     $('extMapperCard').classList.remove('hidden');
     populateHeaderRowSelect();
-    const presetHit = applyColumnOptionsAndAutoMap();
-    // Si el mapeo coincide con el preset guardado o es el formato estándar de 4 columnas, colapsa el detalle
-    const stdOk = $('mapFecha').value !== '' &&
-      (($('mapAmountMode').value === 'one' && $('mapMontoUnico').value !== '') ||
-       ($('mapAmountMode').value === 'two' && ($('mapDebito').value !== '' || $('mapCredito').value !== '')));
-    if (presetHit || stdOk) {
-      $('mapperBody').classList.add('hidden');
-      $('btnToggleMapper').textContent = 'Mostrar';
-    } else {
-      $('mapperBody').classList.remove('hidden');
-      $('btnToggleMapper').textContent = 'Ocultar';
-    }
+    applyColumnOptionsAndAutoMap();
     reparseExtracto();
   } catch (err) {
     $('extFileInfo').textContent = err.message;
@@ -816,19 +804,16 @@ function applyColumnOptionsAndAutoMap() {
   });
 
   const cuenta = $('extCuenta').value;
-  const headerSig = headers.map(normalizarHeader).join('|');
   const saved = loadJson(LS_MAP_PREFIX + cuenta, null);
-  let presetHit = false;
-  if (saved && saved.headerCount === headers.length && (!saved.headerSig || saved.headerSig === headerSig)) {
-    $('mapFecha').value = saved.fecha;
-    $('mapRef').value = saved.ref;
-    $('mapDesc').value = saved.desc;
-    $('mapAmountMode').value = saved.mode;
-    $('mapDebito').value = saved.debito;
-    $('mapCredito').value = saved.credito;
-    $('mapMontoUnico').value = saved.montoUnico;
-    $('mapSaldo').value = saved.saldo;
-    presetHit = true;
+  if (saved && saved.headerCount === headers.length) {
+    $('mapFecha').value = saved.fecha || '';
+    $('mapRef').value = saved.ref || '';
+    $('mapDesc').value = saved.desc || '';
+    $('mapAmountMode').value = saved.mode || 'two';
+    $('mapDebito').value = saved.debito || '';
+    $('mapCredito').value = saved.credito || '';
+    $('mapMontoUnico').value = saved.montoUnico || '';
+    $('mapSaldo').value = saved.saldo || '';
   } else {
     $('mapFecha').value = findColIdx(headers, ['fecha']);
     $('mapRef').value = findColIdx(headers, ['referencia', 'ref', 'comprobante', 'documento']);
@@ -847,13 +832,29 @@ function applyColumnOptionsAndAutoMap() {
     $('mapSaldo').value = findColIdx(headers, ['saldo']);
   }
   toggleAmountModeUI();
-  return presetHit;
 }
 
 function toggleAmountModeUI() {
   const two = $('mapAmountMode').value === 'two';
   $('twoColWrap').classList.toggle('hidden', !two);
   $('oneColWrap').classList.toggle('hidden', two);
+}
+
+function detectarAscendente(lineas) {
+  let ascScore = 0;
+  let descScore = 0;
+  for (let i = 1; i < lineas.length; i++) {
+    const prev = lineas[i - 1];
+    const curr = lineas[i];
+    if (prev.saldoDespues === null || curr.saldoDespues === null) continue;
+    const predAsc = round2(prev.saldoDespues + curr.credito - curr.debito);
+    const predDesc = round2(curr.saldoDespues + prev.credito - prev.debito);
+    if (Math.abs(curr.saldoDespues - predAsc) <= 0.02) ascScore++;
+    if (Math.abs(prev.saldoDespues - predDesc) <= 0.02) descScore++;
+  }
+  if (ascScore > descScore) return true;
+  if (descScore > ascScore) return false;
+  return lineas[0].fecha <= lineas[lineas.length - 1].fecha;
 }
 
 function reparseExtracto() {
@@ -910,39 +911,31 @@ function reparseExtracto() {
   }
 
   state.parsedLineas = lineas;
-  state.extHasSaldoCol = iSaldo !== '' && lineas.some((l) => l.saldoDespues !== null);
-  const badgeEl = $('mapSummaryBadge');
-  if (badgeEl) {
-    const modoTxt = mode === 'two' ? '2 cols (D/C)' : '1 col con signo';
-    const saldoTxt = state.extHasSaldoCol ? 'con Saldo' : 'sin Saldo';
-    badgeEl.textContent = `${modoTxt} · ${saldoTxt}`;
-    badgeEl.className = 'pill pill-ok';
-  }
   if (lineas.length > 0) {
     $('extFechaDesde').value = minF;
     $('extFechaHasta').value = maxF;
-    const periodo = minF.slice(0, 7);
-    $('extPeriodo').value = periodo;
+    $('extPeriodo').value = minF.slice(0, 7);
 
-    // Auto-sugerir saldo inicial y final si hay columna Saldo después
+    // Auto-sugerir saldo inicial y final detectando orden real por saldo corriente
     const first = lineas[0];
     const last = lineas[lineas.length - 1];
     if (first.saldoDespues !== null && last.saldoDespues !== null) {
-      const asc = first.fecha <= last.fecha;
+      const asc = detectarAscendente(lineas);
       const cronoFirst = asc ? first : last;
       const cronoLast = asc ? last : first;
       if (!$('extSaldoInicial').dataset.edited) {
         const sugIni = round2(cronoFirst.saldoDespues - cronoFirst.credito + cronoFirst.debito);
-        $('extSaldoInicial').value = String(sugIni).replace('.', ',');
-        delete $('extSaldoInicial').dataset.restored;
+        $('extSaldoInicial').value = fmtInputDecimal(sugIni);
       }
       if (!$('extSaldoFinal').dataset.edited) {
-        $('extSaldoFinal').value = String(cronoLast.saldoDespues).replace('.', ',');
+        $('extSaldoFinal').value = fmtInputDecimal(cronoLast.saldoDespues);
       }
-    } else {
-      // CSV sin columna Saldo (ej. Banesco): recupera Saldo Inicial guardado del mes
-      restoreSavedSaldoInicial($('extCuenta').value, periodo);
     }
+  } else {
+    $('extFechaDesde').value = '';
+    $('extFechaHasta').value = '';
+    if (!$('extSaldoInicial').dataset.edited) $('extSaldoInicial').value = '';
+    if (!$('extSaldoFinal').dataset.edited) $('extSaldoFinal').value = '';
   }
 
   // Vista previa (primeras 5 filas)
@@ -960,72 +953,25 @@ function reparseExtracto() {
   updateControl1Preview(sumCre, sumDeb);
 }
 
-function countSameRefDebitPairs(lineas) {
-  const byKey = new Map();
-  for (const l of lineas) {
-    if (l.debito > 0 && l.referencia) {
-      const k = `${l.fecha}|${l.referencia}`;
-      if (!byKey.has(k)) byKey.set(k, []);
-      byKey.get(k).push(l);
-    }
-  }
-  let labeledCom = 0;
-  let sameDescPairs = 0;
-  for (const grp of byKey.values()) {
-    if (grp.length < 2) continue;
-    const descs = grp.map((x) => normalizarHeader(x.descripcion));
-    const hasComLabel = descs.some((d) => /\bcom\b|comision/.test(d));
-    if (hasComLabel) {
-      labeledCom++;
-    } else if (descs[0] === descs[1] && descs[0].includes('pago movil')) {
-      sameDescPairs++;
-    }
-  }
-  return { labeledCom, sameDescPairs };
-}
-
 function updateControl1Preview(sumCreIn = null, sumDebIn = null) {
   const sumCre = sumCreIn !== null ? sumCreIn : round2(state.parsedLineas.reduce((a, l) => a + l.credito, 0));
   const sumDeb = sumDebIn !== null ? sumDebIn : round2(state.parsedLineas.reduce((a, l) => a + l.debito, 0));
-  const neto = round2(sumCre - sumDeb);
-  const rawIni = $('extSaldoInicial').value.trim();
-  const rawFin = $('extSaldoFinal').value.trim();
-  const hasIni = rawIni !== '';
-  const hasFin = rawFin !== '';
-  const sIni = hasIni ? round2(parseNumero(rawIni)) : 0;
-  const sFin = hasFin ? round2(parseNumero(rawFin)) : 0;
-  const esperado = round2(sIni + neto);
+  const sIni = round2(parseNumero($('extSaldoInicial').value));
+  const sFin = round2(parseNumero($('extSaldoFinal').value));
+  const esperado = round2(sIni + sumCre - sumDeb);
   const diff = round2(sFin - esperado);
-  const ok = hasIni && hasFin && Math.abs(diff) <= 0.001;
+  const ok = Math.abs(diff) <= 0.001;
 
-  let statusLine;
-  if (!hasIni || !hasFin) {
-    const falta = !hasIni && !hasFin
-      ? 'Ingresa Saldo inicial y Saldo final del banco'
-      : (!hasIni ? 'Ingresa Saldo inicial (día 1 del mes)' : 'Ingresa Saldo final actual del banco');
-    statusLine = `<span class="pill pill-warn">${falta}</span>`;
-  } else {
-    statusLine = `<span class="pill ${ok ? 'pill-ok' : 'pill-err'}">${ok ? 'Control 1 OK' : 'Desfase ' + fmtMoney(diff, 'Bs')}</span>`;
-  }
-
-  const notas = [];
-  if ($('extSaldoInicial').dataset.restored === '1') {
-    notas.push('Saldo inicial recuperado del último cierre de este mes (verifícalo si cambiaste de mes).');
-  }
-  if (!state.extHasSaldoCol) {
-    notas.push('Este CSV no incluye columna Saldo: escribe el Saldo final que ves en el banco para validar Control 1.');
-  }
-  const { labeledCom, sameDescPairs } = countSameRefDebitPairs(state.parsedLineas);
-  if (sameDescPairs > 0) {
-    notas.push(`Aviso: ${sameDescPairs} par(es) de Pago Móvil comparten fecha, referencia y descripción (monto + comisión sin etiqueta "Com").`);
-  } else if (labeledCom > 0) {
-    notas.push(`Detectados ${labeledCom} par(es) Pago Móvil + comisión etiquetada.`);
-  }
+  const fDesde = $('extFechaDesde').value;
+  const fHasta = $('extFechaHasta').value;
+  const multiMes = fDesde && fHasta && fDesde.slice(0, 7) !== fHasta.slice(0, 7);
 
   $('extCheckBox').innerHTML = `
-    <div><strong>${state.parsedLineas.length} línea(s)</strong> · Créditos: <strong>+${fmtMoney(sumCre, 'Bs')}</strong> · Débitos: <strong>-${fmtMoney(sumDeb, 'Bs')}</strong> · Neto: <strong>${neto >= 0 ? '+' : ''}${fmtMoney(neto, 'Bs')}</strong></div>
-    <div style="margin-top:4px;">Esperado: <strong>${hasIni ? fmtMoney(esperado, 'Bs') : '—'}</strong> · Banco: <strong>${hasFin ? fmtMoney(sFin, 'Bs') : '—'}</strong> · ${statusLine}</div>
-    ${notas.map((n) => `<div class="muted" style="margin-top:4px;">• ${esc(n)}</div>`).join('')}
+    <div><strong>${state.parsedLineas.length} línea(s)</strong> · Créditos: <strong>+${fmtMoney(sumCre, 'Bs')}</strong> · Débitos: <strong>-${fmtMoney(sumDeb, 'Bs')}</strong></div>
+    <div style="margin-top:4px;">Esperado: <strong>${fmtMoney(esperado, 'Bs')}</strong> · Banco: <strong>${fmtMoney(sFin, 'Bs')}</strong> ·
+      <span class="pill ${ok ? 'pill-ok' : 'pill-err'}">${ok ? 'Control 1 OK' : 'Desfase ' + fmtMoney(diff, 'Bs')}</span>
+    </div>
+    ${multiMes ? `<div style="margin-top:4px; color: var(--warn);">Aviso: el archivo abarca más de un mes (${esc(fDesde.slice(0, 7))} a ${esc(fHasta.slice(0, 7))}). Verifica el campo Periodo.</div>` : ''}
   `;
 }
 
@@ -1037,15 +983,9 @@ async function importarExtracto() {
   const periodo = $('extPeriodo').value;
   if (!/^\d{4}-\d{2}$/.test(periodo)) return toast('Indica un periodo válido (YYYY-MM)', 'err');
 
-  if ($('extSaldoInicial').value.trim() === '' || $('extSaldoFinal').value.trim() === '') {
-    return toast('Ingresa Saldo inicial y Saldo final del banco (Bs) antes de importar', 'warn');
-  }
-
-  const headerRow = state.rawRows[state.headerRowIdx] || [];
   if ($('mapSavePreset').checked) {
     saveJson(LS_MAP_PREFIX + cuenta, {
-      headerCount: headerRow.length,
-      headerSig: headerRow.map(normalizarHeader).join('|'),
+      headerCount: (state.rawRows[state.headerRowIdx] || []).length,
       fecha: $('mapFecha').value,
       ref: $('mapRef').value,
       desc: $('mapDesc').value,
@@ -1057,9 +997,6 @@ async function importarExtracto() {
     });
   }
 
-  const saldoInicialNum = round2(parseNumero($('extSaldoInicial').value));
-  const saldoFinalNum = round2(parseNumero($('extSaldoFinal').value));
-
   state.busy = true;
   $('btnImportarExtracto').disabled = true;
   $('btnImportarExtracto').textContent = 'Importando y auditando…';
@@ -1070,8 +1007,8 @@ async function importarExtracto() {
       periodo,
       fechaDesde: $('extFechaDesde').value,
       fechaHasta: $('extFechaHasta').value,
-      saldoInicial: saldoInicialNum,
-      saldoFinalBanco: saldoFinalNum,
+      saldoInicial: round2(parseNumero($('extSaldoInicial').value)),
+      saldoFinalBanco: round2(parseNumero($('extSaldoFinal').value)),
       lineas: state.parsedLineas
     });
 
@@ -1081,19 +1018,12 @@ async function importarExtracto() {
       return;
     }
 
-    // Guarda Saldo inicial del mes para que mañana no tengas que reescribirlo
-    saveJson(getSaldoInicialKey(cuenta, periodo), {
-      saldoInicial: saldoInicialNum,
-      updatedAt: todayISO()
-    });
-    delete $('extSaldoInicial').dataset.restored;
-
     state.excepciones = {
       cuenta,
       idLote: res.idLote,
-      candidatosNivel2: res.candidatosNivel2 || [],
-      sinPrecarga: res.sinPrecarga || [],
-      precargasVencidas: res.precargasVencidas || []
+      candidatosNivel2: Array.isArray(res.candidatosNivel2) ? res.candidatosNivel2 : [],
+      sinPrecarga: Array.isArray(res.sinPrecarga) ? res.sinPrecarga : [],
+      precargasVencidas: Array.isArray(res.precargasVencidas) ? res.precargasVencidas : []
     };
     saveJson(LS_EXC, state.excepciones);
     renderExcepciones();
@@ -1147,7 +1077,11 @@ function renderExtractoResult(res) {
 function renderExcepciones() {
   const exc = state.excepciones;
   const card = $('excepcionesCard');
-  if (!exc || (!exc.candidatosNivel2.length && !exc.sinPrecarga.length && !exc.precargasVencidas.length)) {
+  const n2List = Array.isArray(exc?.candidatosNivel2) ? exc.candidatosNivel2 : [];
+  const spList = Array.isArray(exc?.sinPrecarga) ? exc.sinPrecarga : [];
+  const pvList = Array.isArray(exc?.precargasVencidas) ? exc.precargasVencidas : [];
+
+  if (!exc || (!n2List.length && !spList.length && !pvList.length)) {
     card.classList.add('hidden');
     return;
   }
@@ -1158,11 +1092,11 @@ function renderExcepciones() {
     .filter((c) => c.tipoAplicable === 'Ambos' || c.tipoAplicable === tipo)
     .map((c) => `<option value="${esc(c.nombre)}">${esc(c.nombre)}</option>`).join('');
 
-  $('excNivel2Wrap').innerHTML = exc.candidatosNivel2.length
-    ? `<h3 class="section-subtitle">Nivel 2 · Coincidencias probables (${exc.candidatosNivel2.length})</h3>` +
-      exc.candidatosNivel2.map((c, idx) => {
+  $('excNivel2Wrap').innerHTML = n2List.length
+    ? `<h3 class="section-subtitle">Nivel 2 · Coincidencias probables (${n2List.length})</h3>` +
+      n2List.map((c, idx) => {
         const b = c.lineaBanco;
-        const pOpts = c.precargasCandidatas.map((p) =>
+        const pOpts = (c.precargasCandidatas || []).map((p) =>
           `<option value="${esc(p.idPrecarga)}">${esc(p.idPrecarga)} · ${esc(p.fecha)} · Ref:${esc(p.referencia)} · ${esc(p.concepto)}</option>`
         ).join('');
         return `
@@ -1178,9 +1112,9 @@ function renderExcepciones() {
       }).join('')
     : '';
 
-  $('excSinPrecWrap').innerHTML = exc.sinPrecarga.length
-    ? `<h3 class="section-subtitle">Sin precarga (${exc.sinPrecarga.length})</h3>` +
-      exc.sinPrecarga.map((b) => `
+  $('excSinPrecWrap').innerHTML = spList.length
+    ? `<h3 class="section-subtitle">Sin precarga (${spList.length})</h3>` +
+      spList.map((b) => `
         <div class="exc-item" data-sp-linea="${esc(b.idLinea)}">
           <label class="checkbox-row">
             <input type="checkbox" class="sp-check" data-linea="${esc(b.idLinea)}">
@@ -1203,9 +1137,9 @@ function renderExcepciones() {
       `).join('')
     : '';
 
-  $('excVencidasWrap').innerHTML = exc.precargasVencidas.length
-    ? `<h3 class="section-subtitle">Precargas vencidas (${exc.precargasVencidas.length})</h3>` +
-      exc.precargasVencidas.map((p) => `
+  $('excVencidasWrap').innerHTML = pvList.length
+    ? `<h3 class="section-subtitle">Precargas vencidas (${pvList.length})</h3>` +
+      pvList.map((p) => `
         <div class="alert alert-warn"><strong>${esc(p.idPrecarga)}</strong> · ${esc(p.fechaOperacionEst)} (límite ${esc(p.fechaLimiteRevision)}) · ${esc(p.tipo)} ${fmtMoney(p.montoBs, 'Bs')} — ${esc(p.concepto)}</div>
       `).join('')
     : '';
@@ -1220,15 +1154,16 @@ async function aplicarExcepciones() {
 
   document.querySelectorAll('.n2-check:checked').forEach((chk) => {
     const idL = chk.dataset.linea;
-    const sel = document.querySelector(`.n2-prec-sel[data-linea="${CSS.escape(idL)}"]`);
+    const sel = document.querySelector(`.n2-prec-sel[data-linea="${cssEscape(idL)}"]`);
     if (sel && sel.value) emparejamientos.push({ idLineaBanco: idL, idPrecarga: sel.value });
   });
 
   document.querySelectorAll('.sp-check:checked').forEach((chk) => {
     const idL = chk.dataset.linea;
-    const medio = document.querySelector(`.sp-medio[data-linea="${CSS.escape(idL)}"]`)?.value || 'Otro';
-    const categoria = document.querySelector(`.sp-cat[data-linea="${CSS.escape(idL)}"]`)?.value || 'Otros';
-    const concepto = document.querySelector(`.sp-concepto[data-linea="${CSS.escape(idL)}"]`)?.value || '';
+    const escId = cssEscape(idL);
+    const medio = document.querySelector(`.sp-medio[data-linea="${escId}"]`)?.value || 'Otro';
+    const categoria = document.querySelector(`.sp-cat[data-linea="${escId}"]`)?.value || 'Otros';
+    const concepto = document.querySelector(`.sp-concepto[data-linea="${escId}"]`)?.value || '';
     clasificaciones.push({ idLineaBanco: idL, medio, categoria, concepto });
   });
 
@@ -1261,7 +1196,7 @@ async function aplicarExcepciones() {
       clasificaciones,
       lotesPos
     });
-    const d = res.data;
+    const d = res.data || {};
 
     // Retirar los elementos ya resueltos de la bandeja local
     const resolvedN2 = new Set(emparejamientos.map((x) => x.idLineaBanco));
@@ -1269,8 +1204,8 @@ async function aplicarExcepciones() {
       ...clasificaciones.map((x) => x.idLineaBanco),
       ...lotesPos.map((x) => x.idLineaBanco)
     ]);
-    state.excepciones.candidatosNivel2 = state.excepciones.candidatosNivel2.filter((x) => !resolvedN2.has(x.lineaBanco.idLinea));
-    state.excepciones.sinPrecarga = state.excepciones.sinPrecarga.filter((x) => !resolvedSp.has(x.idLinea));
+    state.excepciones.candidatosNivel2 = (state.excepciones.candidatosNivel2 || []).filter((x) => !resolvedN2.has(x.lineaBanco.idLinea));
+    state.excepciones.sinPrecarga = (state.excepciones.sinPrecarga || []).filter((x) => !resolvedSp.has(x.idLinea));
     saveJson(LS_EXC, state.excepciones);
     renderExcepciones();
 
@@ -1278,11 +1213,11 @@ async function aplicarExcepciones() {
     $('posPrecargasIds').value = '';
     $('posConcepto').value = '';
 
-    toast(`Aplicadas: ${d.excepcionesAplicadas} · Estado: ${d.nuevoEstadoAuditoria || 'OK'} (dif ${fmtMoney(d.nuevaDiferenciaBs || 0, 'Bs')})`, 'ok');
+    toast(`Aplicadas: ${d.excepcionesAplicadas || 0} · Estado: ${d.nuevoEstadoAuditoria || 'OK'} (dif ${fmtMoney(d.nuevaDiferenciaBs || 0, 'Bs')})`, 'ok');
     pushLocalLog({
       kind: 'Lote',
-      title: `Excepciones resueltas (${d.excepcionesAplicadas})`,
-      detail: `${cuenta} · ${d.nuevoEstadoAuditoria} · dif=${fmtMoney(d.nuevaDiferenciaBs || 0, 'Bs')}`
+      title: `Excepciones resueltas (${d.excepcionesAplicadas || 0})`,
+      detail: `${cuenta} · ${d.nuevoEstadoAuditoria || 'OK'} · dif=${fmtMoney(d.nuevaDiferenciaBs || 0, 'Bs')}`
     });
     refreshResumen(true);
   } catch (err) {
@@ -1304,16 +1239,16 @@ async function runAuditoriaIntegridad() {
   $('btnAuditarIntegridad').disabled = true;
   try {
     const res = await apiCall('auditar_integridad', { cuenta });
-    const d = res.data;
+    const d = res.data || {};
     const clean = d.filasAlteradas === 0 && d.huerfanas === 0 && d.movEliminados === 0;
     const box = $('audResultBox');
     box.classList.remove('hidden');
     box.innerHTML = `
       <span class="pill ${clean ? 'pill-ok' : 'pill-err'}">${clean ? 'Integridad OK' : 'Alertas detectadas'}</span>
       <div class="small" style="margin-top:6px;">
-        Filas alteradas: <strong>${d.filasAlteradas}</strong> ·
-        Vínculos huérfanos: <strong>${d.huerfanas}</strong> ·
-        Movimientos eliminados: <strong>${d.movEliminados}</strong>
+        Filas alteradas: <strong>${d.filasAlteradas ?? 0}</strong> ·
+        Vínculos huérfanos: <strong>${d.huerfanas ?? 0}</strong> ·
+        Movimientos eliminados: <strong>${d.movEliminados ?? 0}</strong>
       </div>
     `;
     toast(clean ? 'Integridad intacta' : 'Se detectaron alertas de integridad', clean ? 'ok' : 'err');
@@ -1382,6 +1317,9 @@ function bindEvents() {
     const url = $('cfgApiUrl').value.trim();
     const token = $('cfgApiToken').value.trim();
     if (!url || !token) return toast('Completa URL y token', 'err');
+    if (!/^https:\/\/|^http:\/\/localhost/i.test(url)) {
+      return toast('La URL debe empezar por https://', 'err');
+    }
     if (!url.endsWith('/exec')) toast('Aviso: normalmente la URL de Apps Script termina en /exec', 'warn');
     state.cfg = { url, token };
     saveJson(LS_CFG, state.cfg);
@@ -1422,29 +1360,11 @@ function bindEvents() {
   // Extracto CSV/Excel
   $('inputExtracto').addEventListener('change', (e) => {
     delete $('extSaldoInicial').dataset.edited;
-    delete $('extSaldoInicial').dataset.restored;
     delete $('extSaldoFinal').dataset.edited;
-    $('extSaldoFinal').value = '';
     handleExtractoFile(e.target.files[0]);
   });
   $('extCuenta').addEventListener('change', () => {
-    delete $('extSaldoInicial').dataset.edited;
-    delete $('extSaldoInicial').dataset.restored;
-    $('extSaldoInicial').value = '';
-    if (state.rawRows.length) {
-      applyColumnOptionsAndAutoMap();
-      reparseExtracto();
-    } else {
-      restoreSavedSaldoInicial($('extCuenta').value, $('extPeriodo').value);
-    }
-  });
-  $('extPeriodo').addEventListener('change', () => {
-    if (!$('extSaldoInicial').dataset.edited) {
-      delete $('extSaldoInicial').dataset.restored;
-      $('extSaldoInicial').value = '';
-      restoreSavedSaldoInicial($('extCuenta').value, $('extPeriodo').value);
-      updateControl1Preview();
-    }
+    if (state.rawRows.length) { applyColumnOptionsAndAutoMap(); reparseExtracto(); }
   });
   $('btnToggleMapper').addEventListener('click', () => {
     const hidden = $('mapperBody').classList.toggle('hidden');
@@ -1459,7 +1379,7 @@ function bindEvents() {
   ['mapFecha', 'mapRef', 'mapDesc', 'mapDebito', 'mapCredito', 'mapMontoUnico', 'mapSaldo'].forEach((id) => {
     $(id).addEventListener('change', reparseExtracto);
   });
-  $('extSaldoInicial').addEventListener('input', () => { $('extSaldoInicial').dataset.edited = '1'; delete $('extSaldoInicial').dataset.restored; updateControl1Preview(); });
+  $('extSaldoInicial').addEventListener('input', () => { $('extSaldoInicial').dataset.edited = '1'; updateControl1Preview(); });
   $('extSaldoFinal').addEventListener('input', () => { $('extSaldoFinal').dataset.edited = '1'; updateControl1Preview(); });
   $('btnImportarExtracto').addEventListener('click', importarExtracto);
 
