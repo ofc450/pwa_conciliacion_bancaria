@@ -25,6 +25,7 @@ const state = {
   extHasSaldoCol: false,
   dualAmountCount: 0,
   lineasIgnoradasCero: 0,
+  lineasPreviasCorte: 0,
   excepciones: loadJson(LS_EXC, null),
   localLog: loadJson(LS_LOG, []),
   busy: false
@@ -285,7 +286,7 @@ async function refreshResumen(silent = false) {
     populateSelects();
     renderResumen();
     renderExcepciones();
-    if (state.parsedLineas.length) updateControl1Preview();
+    if (state.rawRows.length) reparseExtracto();
     setStatus(`Conectado · ${res.data.fechaServidor}`);
     if (!silent) toast('Datos actualizados', 'ok');
   } catch (err) {
@@ -1030,6 +1031,11 @@ function resolverSaldosExtractoLocal(lineas) {
   };
 }
 
+function getCuentaActivaExtracto() {
+  const cuentaId = $('extCuenta')?.value || '';
+  return (state.resumen?.cuentas || []).find((x) => x.idCuenta === cuentaId) || null;
+}
+
 function resolverSaldoInicialSistemaLocal(cuentaId, periodo, fechaDesde) {
   const c = (state.resumen?.cuentas || []).find((x) => x.idCuenta === cuentaId);
   if (!c || !periodo || !fechaDesde) return { valor: null, origen: '', loteRef: null };
@@ -1061,7 +1067,12 @@ function resolverSaldoInicialSistemaLocal(cuentaId, periodo, fechaDesde) {
       loteRef: bestLote
     };
   }
-  if (c.fechaSaldoInicial && fechaDesde === c.fechaSaldoInicial) {
+  if (c.fechaSaldoInicial && (
+    fechaDesde === c.fechaSaldoInicial ||
+    (fechaDesde > c.fechaSaldoInicial &&
+      fechaDesde.slice(0, 7) === c.fechaSaldoInicial.slice(0, 7) &&
+      !bestLote && !(esInicioMes && prevLote))
+  )) {
     return {
       valor: round2(c.saldoInicial),
       origen: `Saldo_Inicial de Cuentas (base ${c.fechaSaldoInicial})`,
@@ -1115,6 +1126,9 @@ function reparseExtracto() {
   const iUni = $('mapMontoUnico').value;
   const iSaldo = $('mapSaldo').value;
 
+  const cAct = getCuentaActivaExtracto();
+  const corteISO = cAct?.fechaSaldoInicial || '';
+
   const lineas = [];
   let sumDeb = 0;
   let sumCre = 0;
@@ -1122,12 +1136,19 @@ function reparseExtracto() {
   let maxF = '0000-00-00';
   let dualAmountCount = 0;
   let ignoradasCero = 0;
+  let previasCorte = 0;
 
   if (iFecha !== '') {
     for (let r = state.headerRowIdx + 1; r < state.rawRows.length; r++) {
       const row = state.rawRows[r];
       const f = normalizarFechaISO(row[Number(iFecha)]);
       if (!f) continue;
+
+      // Omitir filas anteriores a Fecha_Saldo_Inicial (espejo de 02_Core.gs v1.1.0)
+      if (corteISO && f < corteISO) {
+        previasCorte++;
+        continue;
+      }
 
       let debito = 0;
       let credito = 0;
@@ -1169,6 +1190,7 @@ function reparseExtracto() {
   state.extHasSaldoCol = iSaldo !== '' && lineas.some((l) => l.saldoDespues !== null);
   state.dualAmountCount = dualAmountCount;
   state.lineasIgnoradasCero = ignoradasCero;
+  state.lineasPreviasCorte = previasCorte;
 
   if (lineas.length > 0) {
     $('extFechaDesde').value = minF;
@@ -1178,6 +1200,10 @@ function reparseExtracto() {
     $('extFechaDesde').value = '';
     $('extFechaHasta').value = '';
   }
+
+  const emptyMsg = previasCorte > 0
+    ? `Sin movimientos nuevos desde ${esc(corteISO)} (${previasCorte} fila(s) previa(s) al corte omitida(s)).`
+    : 'Sin movimientos válidos con este mapeo.';
 
   // Vista previa (primeras 5 filas)
   $('extPreviewTable').querySelector('tbody').innerHTML = lineas.slice(0, 5).map((l) => `
@@ -1189,7 +1215,7 @@ function reparseExtracto() {
       <td>${fmtMoney(l.credito, '')}</td>
       <td>${l.saldoDespues !== null ? fmtMoney(l.saldoDespues, '') : '—'}</td>
     </tr>
-  `).join('') || '<tr><td colspan="6" class="muted">Sin movimientos válidos con este mapeo.</td></tr>';
+  `).join('') || `<tr><td colspan="6" class="muted">${emptyMsg}</td></tr>`;
 
   const noteEl = $('extPreviewNote');
   if (lineas.length > 5) {
@@ -1210,9 +1236,10 @@ function resolverEstadoSaldosPreview() {
   const fDesde = $('extFechaDesde').value;
   const fHasta = $('extFechaHasta').value;
 
+  const cAct = getCuentaActivaExtracto();
   const extraido = resolverSaldosExtractoLocal(state.parsedLineas);
   const refCont = resolverSaldoInicialSistemaLocal(cuenta, periodo, fDesde);
-  const savedLocalIni = (!extraido.tieneSaldo && refCont.valor === null)
+  const savedLocalIni = (!extraido.tieneSaldo && refCont.valor === null && !cAct?.fechaSaldoInicial)
     ? restoreSavedSaldoInicialLocal(cuenta, periodo)
     : null;
 
@@ -1352,9 +1379,20 @@ function updateControl1Preview(sumCreIn = null, sumDebIn = null) {
   if (state.lineasIgnoradasCero > 0) {
     avisos.push(`<div style="margin-top:4px;" class="muted">${state.lineasIgnoradasCero} fila(s) con monto 0,00 serán ignoradas.</div>`);
   }
+  if (state.lineasPreviasCorte > 0) {
+    const corteTxt = getCuentaActivaExtracto()?.fechaSaldoInicial || '';
+    avisos.push(`<div style="margin-top:4px;" class="muted">${state.lineasPreviasCorte} fila(s) previa(s) a Fecha_Saldo_Inicial (${esc(corteTxt)}) omitida(s) (ya incluidas en saldo inicial).</div>`);
+  }
 
   let controlHtml = '';
-  if (ctx.requiereSaldoInicial) {
+  if (totalLineas === 0 && state.lineasPreviasCorte > 0) {
+    controlHtml = `
+      <div style="margin-top:4px;">
+        <span class="pill pill-muted">Sin movimientos nuevos</span>
+        <span class="muted"> Todas las filas del archivo son anteriores a la fecha base de la cuenta.</span>
+      </div>
+    `;
+  } else if (ctx.requiereSaldoInicial) {
     controlHtml = `
       <div style="margin-top:4px;">
         <span class="pill pill-warn">Saldo inicial requerido</span>
@@ -1382,7 +1420,13 @@ function updateControl1Preview(sumCreIn = null, sumDebIn = null) {
 
 async function importarExtracto() {
   if (state.busy) return;
-  if (state.parsedLineas.length === 0) return toast('No hay líneas válidas para importar', 'err');
+  if (state.parsedLineas.length === 0) {
+    if (state.lineasPreviasCorte > 0) {
+      const corte = getCuentaActivaExtracto()?.fechaSaldoInicial || '';
+      return toast(`Sin movimientos nuevos desde ${corte} (${state.lineasPreviasCorte} línea(s) previa(s) omitida(s))`, 'ok');
+    }
+    return toast('No hay líneas válidas para importar', 'err');
+  }
   if (state.dualAmountCount > 0) return toast('Corrige el mapeo: hay filas con débito y crédito a la vez', 'err');
 
   const cuenta = $('extCuenta').value;
@@ -1451,6 +1495,10 @@ async function importarExtracto() {
       }
       return;
     }
+    if (res.sinMovimientosNuevos) {
+      toast(res.mensaje || 'No hay movimientos nuevos desde Fecha_Saldo_Inicial.', 'ok');
+      return;
+    }
 
     if (res.saldoInicial !== undefined && res.saldoInicial !== null) {
       saveJson(getSaldoInicialKey(cuenta, periodo), {
@@ -1513,6 +1561,16 @@ function renderExtractoResult(res) {
     `;
     return;
   }
+  if (res.sinMovimientosNuevos) {
+    card.innerHTML = `
+      <div class="row-between">
+        <h2 class="section-title">Sin movimientos nuevos</h2>
+        <span class="pill pill-muted">Omitido</span>
+      </div>
+      <div class="alert alert-ok">${esc(res.mensaje || 'No hay movimientos nuevos desde la fecha base de la cuenta.')}</div>
+    `;
+    return;
+  }
 
   const origenTxt = res.origenSaldos ? `Origen saldos: ${esc(res.origenSaldos)}` : '';
   const autoBadge = res.saldosCalculadosAuto
@@ -1520,6 +1578,9 @@ function renderExtractoResult(res) {
     : '<span class="pill pill-muted">Saldos manuales</span>';
   const ceroInfo = res.lineasIgnoradasCero > 0
     ? ` · ${res.lineasIgnoradasCero} fila(s) en 0 ignoradas`
+    : '';
+  const corteInfo = res.lineasPreviasCorte > 0
+    ? ` · ${res.lineasPreviasCorte} previa(s) al corte omitida(s)`
     : '';
 
   card.innerHTML = `
@@ -1530,7 +1591,7 @@ function renderExtractoResult(res) {
         <span class="pill ${pillClassForEstado(res.estadoAuditoria)}">${esc(res.estadoAuditoria)}</span>
       </div>
     </div>
-    ${origenTxt ? `<div class="small muted">${origenTxt}${ceroInfo}</div>` : (ceroInfo ? `<div class="small muted">${ceroInfo.slice(3)}</div>` : '')}
+    ${origenTxt ? `<div class="small muted">${origenTxt}${ceroInfo}${corteInfo}</div>` : ((ceroInfo || corteInfo) ? `<div class="small muted">${(ceroInfo + corteInfo).slice(3)}</div>` : '')}
     <div class="kpi-grid">
       <div class="kpi-box"><div class="kpi-label">Saldo Banco / Movimientos</div><div class="small"><strong>${fmtMoney(res.saldoFinalBanco, 'Bs')}</strong> / ${fmtMoney(res.saldoFinalMovimientos, 'Bs')}</div></div>
       <div class="kpi-box"><div class="kpi-label">Diferencia Bs</div><div class="kpi-value ${Math.abs(res.diferenciaBs) > 0.001 ? 'err' : 'ok'}">${fmtMoney(res.diferenciaBs, 'Bs')}</div></div>
